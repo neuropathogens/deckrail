@@ -52,6 +52,7 @@ In the sidebar:
 | `J` `K` | move the session or section down / up |
 | `Enter` on a section | collapse or expand it |
 | `,` | settings |
+| `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |
 | `q` | quit; sessions keep running |
 
 You can also click a row, section or setting. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".

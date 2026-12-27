@@ -14,7 +14,23 @@ SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 STARRED = "Starred"
 BUILT_IN = ["Sessions", "Shells", "Background", "Other windows"]
 HINTS = ["⌥1-9 switch  ⌥n new", "⌥s sidebar", "↑↓ ⏎ open   e rename", "n new  f folder  r resume",
-         "s shell  x close  q quit", "* star  m section  J/K move", ", settings"]
+         "s shell  x close  q quit", "* star  m section  J/K move", ", settings  ? help"]
+HELP = [
+    ("Anywhere", [
+        "⌥1-9 switch session", "⌥n   new session", "⌥s   toggle focus",
+    ]),
+    ("Sidebar", [
+        "↑/k ↓/j  select", "Enter    open/toggle", "Space toggle section",
+        "1-9 switch session", "n new    f pick folder", "r resume   s shell",
+        "e rename   x close", "* star/unstar", "m move to section",
+        "J/K move down/up", "Esc/Tab/→ to session", ", settings   ? help",
+        "q quit (keep sessions)",
+    ]),
+    ("Settings", [
+        "↑/k ↓/j  select", "←/h →/l  change",
+        "Enter/Space change", "Esc or , or q  back",
+    ]),
+]
 SETTINGS = [("title", "Name"), ("theme", "Theme"), ("permissions", "New session permissions"),
             ("width", "Width"), ("hints", "Key hints")]
 
@@ -25,6 +41,8 @@ def width(s):
 
 
 def fit(s, n):
+    if n <= 0:
+        return ""
     s = "".join(c for c in s if c.isprintable())
     if width(s) <= n:
         return s + " " * (n - width(s))
@@ -50,6 +68,7 @@ class Deck:
         self.scr = scr
         self.settings = settings or Settings()
         self.editing = None     # row number on the settings screen, or None
+        self.help_top = None    # first visible help row, or None when closed
         self.rows = []          # every session, in display order
         self.nav = []           # what the cursor moves over: section headers and visible rows
         self.hit = {}           # screen y -> item
@@ -314,11 +333,26 @@ class Deck:
         return next((r for r in self.nav if r["key"] == self.cursor), None)
 
     def key(self, c):
+        # tmux forwards global shortcuts as plain digits and n.
+        shortcut = isinstance(c, str) and c in "123456789n"
+        if self.help_top is not None:
+            if c == "\x1b":
+                self.help_top = None
+                return
+            if c in (curses.KEY_DOWN, "j"):
+                self.help_top += 1
+            elif c in (curses.KEY_UP, "k"):
+                self.help_top = max(0, self.help_top - 1)
+            if not shortcut:
+                return
+            self.help_top = None
+        elif c == "?":
+            self.help_top = 0
+            return
         i = next((n for n, r in enumerate(self.nav) if r["key"] == self.cursor), 0)
         r = self.current()
         if self.editing is not None and c != curses.KEY_MOUSE:
-            # Option+1-9 and Option+n arrive here too, and should work from any screen.
-            if not (isinstance(c, str) and c in "123456789n"):
+            if not shortcut:
                 return self.settings_key(c)
             self.editing = None
         if c in (curses.KEY_DOWN, "j") and self.nav:
@@ -417,10 +451,29 @@ class Deck:
     def c(self, n):
         return curses.color_pair(n)
 
+    def draw_help(self, h, w):
+        rows = []
+        for title, lines in HELP:
+            rows.append((title, self.c(7) | curses.A_BOLD))
+            rows.extend((line, self.c(1)) for line in lines)
+        # Keep the controls visible while scrolling, unless only one row fits.
+        start = int(h > 1)
+        limit = max(0, len(rows) - (h - start))
+        self.help_top = min(self.help_top, limit)
+        if start:
+            hint = "Esc back  ↑↓ scroll" if limit else "Esc closes help"
+            self.put(0, 0, fit(" " + hint, w - 1), curses.A_BOLD)
+        visible = rows[self.help_top:self.help_top + h - start]
+        for y, (line, attr) in enumerate(visible, start):
+            self.put(y, 0, fit(" " + line, w - 1), attr)
+        self.scr.refresh()
+
     def draw(self):
         h, w = self.scr.getmaxyx()
         self.scr.erase()
         self.hit = {}
+        if self.help_top is not None:
+            return self.draw_help(h, w)
         if self.editing is not None:
             self.draw_settings()
             return self.scr.refresh()

@@ -9,6 +9,9 @@ from deckrail.settings import Settings
 
 
 class Text(unittest.TestCase):
+    def test_fit_with_no_available_columns(self):
+        self.assertEqual(sidebar.fit("Esc closes help", 0), "")
+
     def test_fit_pads_and_truncates(self):
         self.assertEqual(sidebar.fit("ab", 4), "ab  ")
         self.assertEqual(sidebar.fit("abcdef", 4), "abc…")
@@ -66,6 +69,66 @@ class Rows(unittest.TestCase):
              mock.patch.object(tmux, "sessions", return_value=mock.Mock(stdout="\n".join(windows))):
             self.deck.refresh()
         return [(r["section"], r["name"]) for r in self.deck.rows]
+
+    def help_lines(self, height=24):
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (height, 24)
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        return [call.args[2].strip() for call in self.deck.scr.addstr.call_args_list]
+
+    def test_help_fits_small_sidebar_without_hints(self):
+        self.deck.settings["hints"] = False
+        self.deck.key("?")
+        lines = self.help_lines()
+        self.assertIn("Esc closes help", lines[0])
+        self.assertIn("⌥1-9 switch session", lines)
+        self.assertIn("J/K move down/up", lines)
+        self.assertIn("Esc or , or q  back", lines)
+        self.assertNotIn("…", "".join(lines))
+        with mock.patch.object(self.deck, "to_main") as focus:
+            self.deck.key("\x1b")
+            focus.assert_not_called()
+        self.assertIsNone(self.deck.help_top)
+
+    def test_short_help_scrolls_and_resets_after_resize(self):
+        self.deck.key("?")
+        self.assertIn("↑↓ scroll", self.help_lines(10)[0])
+        for _ in range(24):
+            self.deck.key("j")
+        self.assertEqual(self.help_lines(10)[-1], "Esc or , or q  back")
+        self.deck.key("k")
+        self.assertNotIn("Esc or , or q  back", self.help_lines(10))
+        self.assertEqual(self.help_lines()[1], "Anywhere")
+
+    def test_help_consumes_keys_and_returns_to_settings(self):
+        self.deck.key(",")
+        self.deck.key("j")
+        self.deck.key("?")
+        self.deck.key("j")
+        self.assertIsNotNone(self.deck.help_top)
+        self.deck.key("\x1b")
+        self.assertIsNone(self.deck.help_top)
+        self.assertEqual(self.deck.editing, 1)
+        self.deck.key("k")
+        self.assertEqual(self.deck.editing, 0)
+
+    def test_global_new_session_from_help(self):
+        self.deck.key("?")
+        with mock.patch.object(self.deck, "new") as new:
+            self.deck.key("n")
+            new.assert_called_once_with()
+        self.assertIsNone(self.deck.help_top)
+
+    def test_forwarded_digit_from_settings_help(self):
+        self.deck.rows = [{"win": "@1"}]
+        self.deck.key(",")
+        self.deck.key("?")
+        with mock.patch.object(self.deck, "activate") as activate:
+            self.deck.key("1")
+            activate.assert_called_once_with(self.deck.rows[0])
+        self.assertIsNone(self.deck.help_top)
+        self.assertIsNone(self.deck.editing)
 
     def test_groups_in_order(self):
         rows = self.refresh(
