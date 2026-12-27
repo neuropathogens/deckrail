@@ -132,6 +132,30 @@ class Preferences(unittest.TestCase):
         self.assertEqual((s["width"], s["permissions"], s["collapsed"], s["hints"]), (30, "default", [], True))
         self.assertEqual(s.theme(), s.themes()["default"])
 
+    def test_invalid_setting_warns_without_rewriting(self):
+        original = '{"width": 500}'
+        s = self.load(original)
+        self.assertEqual(s["width"], 30)
+        self.assertEqual(s.warning, "width ignored")
+        with open(self.path) as f:
+            self.assertEqual(f.read(), original)
+
+    def test_invalid_settings_warn_in_default_order(self):
+        s = self.load('{"hints": 1, "width": 500, "permissions": "yolo", "unknown": 0}')
+        self.assertEqual(s.warning, "permissions, width, hints ignored")
+        self.assertEqual((s["permissions"], s["width"], s["hints"]), ("default", 30, True))
+
+    def test_invalid_permission_name_visible_in_narrow_sidebar(self):
+        s = self.load('{"width": 20, "permissions": "yolo"}')
+        self.assertIn("permissions", sidebar.fit(" " + s.warning, s["width"] - 1))
+        self.assertEqual(s.claude_args(), [])
+
+    def test_valid_and_missing_settings_do_not_warn(self):
+        for text in ("{}", '{"width": 48, "hints": false}', '{"unknown": 0}'):
+            with self.subTest(text=text):
+                self.assertEqual(self.load(text).warning, "")
+        self.assertEqual(Settings(self.path + ".absent").warning, "")
+
     def test_broken_file_is_kept(self):
         s = self.load("{oops")
         s["width"] = 40
