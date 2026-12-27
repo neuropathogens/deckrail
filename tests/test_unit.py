@@ -12,6 +12,13 @@ class Text(unittest.TestCase):
     def test_fit_with_no_available_columns(self):
         self.assertEqual(sidebar.fit("Esc closes help", 0), "")
 
+    def test_default_hints_fit_the_sidebar_width(self):
+        for hint in sidebar.HINTS:
+            self.assertEqual(sidebar.fit(" " + hint, 29).rstrip(), " " + hint)
+        self.assertIn("J/K move", sidebar.HINTS[5])
+        self.assertIn("u unread", sidebar.HINTS[6])
+        self.assertIn("? help", sidebar.HINTS[6])
+
     def test_fit_pads_and_truncates(self):
         self.assertEqual(sidebar.fit("ab", 4), "ab  ")
         self.assertEqual(sidebar.fit("abcdef", 4), "abc…")
@@ -82,6 +89,7 @@ class Rows(unittest.TestCase):
         self.deck.key("?")
         lines = self.help_lines()
         self.assertIn("Esc closes help", lines[0])
+        self.assertIn("u mark unread", "\n".join(lines))
         self.assertIn("⌥1-9 switch session", lines)
         self.assertIn("J/K move down/up", lines)
         self.assertIn("Esc or , or q  back", lines)
@@ -149,6 +157,21 @@ class Rows(unittest.TestCase):
         for status, unread in (("idle", set()), ("busy", set()), ("idle", {"@2"}), ("busy", set())):
             self.refresh(windows, [{"pid": 1, "status": status}, {"pid": 2, "status": status}])
             self.assertEqual(self.deck.unread, unread)
+
+    def test_mark_unread_stays_until_session_is_opened(self):
+        windows = [window("@1", 1, active="1"), window("@2", 2)]
+        self.refresh(windows, [{"pid": 1}, {"pid": 2}])
+        self.deck.cursor = "@1"
+
+        self.deck.key("u")
+        self.assertEqual(self.deck.unread, {"@1"})
+
+        self.refresh(windows, [{"pid": 1}, {"pid": 2}])
+        self.assertEqual(self.deck.unread, {"@1"})
+
+        with mock.patch.object(tmux, "sessions"), mock.patch.object(tmux, "ui"):
+            self.deck.activate(self.deck.rows[0])
+        self.assertEqual(self.deck.unread, set())
 
 
     def visible(self):

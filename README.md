@@ -47,6 +47,7 @@ In the sidebar:
 | `r` | resume an earlier session |
 | `s` | open a shell |
 | `e` / `x` | rename / close |
+| `u` | mark the selected session unread |
 | `*` | star, which moves it to the top |
 | `m` | move to a section you name |
 | `J` `K` | move the session or section down / up |
