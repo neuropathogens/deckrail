@@ -67,6 +67,26 @@ class Rows(unittest.TestCase):
             self.deck.refresh()
         return [(r["section"], r["name"]) for r in self.deck.rows]
 
+    def test_search_filters_names_and_enter_opens_match(self):
+        self.refresh([window("@1", 1, label="API"), window("@2", 2, label="Web UI")], [])
+        self.deck.key("/")
+        for c in "web":
+            self.deck.key(c)
+        self.assertEqual([r["name"] for r in self.deck.nav if "name" in r], ["Web UI"])
+        with mock.patch.object(self.deck, "activate") as activate:
+            self.deck.key("\n")
+            self.assertEqual(activate.call_args.args[0]["key"], "@2")
+        self.assertFalse(self.deck.searching)
+        self.assertEqual(self.deck.search, "")
+
+    def test_search_escape_restores_all_rows(self):
+        self.refresh([window("@1", 1, label="API"), window("@2", 2, label="Web UI")], [])
+        self.deck.key("/")
+        self.deck.key("z")
+        self.assertFalse(self.deck.nav)
+        self.deck.key("\x1b")
+        self.assertEqual(len([r for r in self.deck.nav if "name" in r]), 2)
+
     def test_groups_in_order(self):
         rows = self.refresh(
             [window("@1", 1, kind="shell"), window("@2", 2, active="1"), window("@3", 3, label="mine")],

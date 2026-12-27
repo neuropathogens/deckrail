@@ -62,6 +62,8 @@ class Deck:
         self.active = None
         self.sections = []
         self.top = 0
+        self.search = ""
+        self.searching = False
 
     # ---- data -------------------------------------------------------------
     def refresh(self):
@@ -112,11 +114,17 @@ class Deck:
         """Work out what is visible. A collapsed section still shows rows that need attention."""
         self.nav = []
         for name in self.sections:
-            closed = name in self.settings["collapsed"]
+            matches = [r for r in self.rows if r["section"] == name and
+                       self.search.casefold() in r["name"].casefold()]
+            if self.search and not matches:
+                continue
+            closed = name in self.settings["collapsed"] and not self.search
             self.nav.append(dict(key="section:" + name, header=name, closed=closed))
-            self.nav += [r for r in self.rows if r["section"] == name and (not closed or self.loud(r))]
+            self.nav += [r for r in matches if not closed or self.loud(r)]
         if self.cursor not in [i["key"] for i in self.nav]:
-            self.cursor = self.active or next((i["key"] for i in self.nav if "header" not in i), None)
+            keys = {i["key"] for i in self.nav}
+            self.cursor = self.active if self.active in keys else next(
+                (i["key"] for i in self.nav if "header" not in i), None)
 
     def loud(self, r):
         return r["active"] or r["key"] in self.unread or r["status"] in NEEDS_YOU
@@ -314,6 +322,37 @@ class Deck:
         return next((r for r in self.nav if r["key"] == self.cursor), None)
 
     def key(self, c):
+        if self.searching and c != curses.KEY_MOUSE:
+            if c == "\x1b":
+                self.search = ""
+                self.searching = False
+                self.arrange()
+                return
+            if c in ("\n", "\r", curses.KEY_ENTER):
+                r = self.current()
+                if r and "header" not in r:
+                    self.activate(r)
+                self.search = ""
+                self.searching = False
+                self.arrange()
+                return
+            if c in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                self.search = self.search[:-1]
+            elif isinstance(c, str) and c.isprintable():
+                self.search += c
+            elif c in (curses.KEY_DOWN, curses.KEY_UP):
+                i = next((n for n, r in enumerate(self.nav) if r["key"] == self.cursor), 0)
+                step = 1 if c == curses.KEY_DOWN else -1
+                if self.nav:
+                    self.cursor = self.nav[max(0, min(i + step, len(self.nav) - 1))]["key"]
+                return
+            self.arrange()
+            return
+        if c == "/" and self.editing is None:
+            self.searching = True
+            self.search = ""
+            self.arrange()
+            return
         i = next((n for n, r in enumerate(self.nav) if r["key"] == self.cursor), 0)
         r = self.current()
         if self.editing is not None and c != curses.KEY_MOUSE:
@@ -424,7 +463,8 @@ class Deck:
         if self.editing is not None:
             self.draw_settings()
             return self.scr.refresh()
-        self.put(0, 0, fit(" " + self.settings["title"], w - 1), self.c(7) | curses.A_BOLD)
+        title = "/" + self.search if self.searching else self.settings["title"]
+        self.put(0, 0, fit(" " + title, w - 1), self.c(7) | curses.A_BOLD)
         mode = self.settings["permissions"]
         new = "new", " + New session" + ("" if mode == "default" else " (%s)" % mode)
         number = {r["key"]: n for n, r in enumerate(self.rows)}
