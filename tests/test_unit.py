@@ -90,6 +90,7 @@ class Rows(unittest.TestCase):
         lines = self.help_lines()
         self.assertIn("Esc closes help", lines[0])
         self.assertIn("u mark unread", "\n".join(lines))
+        self.assertIn("d same", "\n".join(lines))
         self.assertIn("⌥1-9 switch session", lines)
         self.assertIn("J/K move down/up", lines)
         self.assertIn("Esc or , or q  back", lines)
@@ -214,6 +215,62 @@ class Rows(unittest.TestCase):
         with mock.patch.object(tmux, "sessions"), mock.patch.object(tmux, "ui"):
             self.deck.activate(self.deck.rows[0])
         self.assertEqual(self.deck.unread, set())
+
+    def test_d_opens_session_in_selected_sessions_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            dirs = {}
+            for name in ("tmux", "attached", "background", "external"):
+                dirs[name] = os.path.join(root, name)
+                os.mkdir(dirs[name])
+            sessions = [
+                {"pid": 1, "cwd": dirs["tmux"]},
+                {"pid": 4, "cwd": dirs["attached"], "kind": "background", "sessionId": "attach12-3456"},
+                {"pid": 2, "cwd": dirs["background"], "kind": "background", "sessionId": "bg-1"},
+                {"pid": 3, "cwd": dirs["external"], "kind": "interactive", "entrypoint": "cli", "tty": "ttys002"},
+            ]
+            self.refresh([window("@1", 1, active="1"), window("@2", 99, job="attach12")], sessions)
+            for key, want in (("@1", dirs["tmux"]), ("@2", dirs["attached"]),
+                              ("p2", dirs["background"]), ("p3", dirs["external"])):
+                with self.subTest(key=key):
+                    self.deck.cursor = key
+                    with mock.patch.object(tmux, "sessions", return_value=mock.Mock(returncode=0, stdout="@9\n")) as tm, \
+                         mock.patch.object(tmux, "ui") as ui:
+                        self.deck.key("d")
+                    self.assertEqual(tm.call_args_list[0], mock.call(
+                        "new-window", "-t", "main:", "-c", want, "-P", "-F", "#{window_id}",
+                        claude.command(self.deck.settings)))
+                    self.assertEqual(self.deck.cursor, "@9")
+                    ui.assert_called_once_with("select-pane", "-t", "deck:0.1")
+
+    def test_d_reports_missing_or_invalid_cwd(self):
+        for session in ({"pid": 1}, {"pid": 1, "cwd": None}, {"pid": 1, "cwd": ""}, {"pid": 1, "cwd": 123}):
+            with self.subTest(session=session):
+                self.refresh([window("@1", 1, active="1")], [session])
+                self.deck.cursor = "@1"
+                with mock.patch.object(self.deck, "new") as new:
+                    self.deck.key("d")
+                    new.assert_not_called()
+                self.assertEqual(self.deck.msg, "Folder unknown")
+
+    def test_d_reports_deleted_folder(self):
+        with tempfile.TemporaryDirectory() as parent:
+            gone = os.path.join(parent, "deleted")
+            os.mkdir(gone)
+            os.rmdir(gone)
+            self.refresh([window("@1", 1, active="1")], [{"pid": 1, "cwd": gone}])
+            self.deck.cursor = "@1"
+            with mock.patch.object(self.deck, "new") as new:
+                self.deck.key("d")
+                new.assert_not_called()
+            self.assertEqual(self.deck.msg, "No such folder")
+
+    def test_d_on_section_header_asks_for_a_session(self):
+        self.refresh([window("@1", 1, active="1")], [{"pid": 1}])
+        self.deck.cursor = "section:Sessions"
+        with mock.patch.object(self.deck, "new") as new:
+            self.deck.key("d")
+            new.assert_not_called()
+        self.assertEqual(self.deck.msg, "Choose a session first")
 
 
     def visible(self):

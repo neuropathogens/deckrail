@@ -22,7 +22,7 @@ HELP = [
     ]),
     ("Sidebar", [
         "↑/k ↓/j  select", "Enter    open/toggle", "Space toggle section",
-        "1-9 switch session", "n new    f pick folder", "r resume   s shell",
+        "1-9 switch session", "n new  d same  f pick", "r resume   s shell",
         "e rename   x close", "* star  u mark unread", "m move to section",
         "J/K move down/up", "Esc/Tab/→ to session", ", settings   ? help",
         "q quit (keep sessions)",
@@ -105,14 +105,15 @@ class Deck:
                 key=win, win=win, kind=kind, star=star == "1", custom=section,
                 section=STARRED if star == "1" else section or ("Shells" if kind == "shell" else "Sessions"),
                 name=label or (s or {}).get("name") or default,
-                status="exited" if dead == "1" else (s or {}).get("status", ""), active=active == "1")
+                status="exited" if dead == "1" else (s or {}).get("status", ""), active=active == "1",
+                cwd=(s or {}).get("cwd"))
             if self.settings["branch"] and s:
                 row["branch"] = self.git_branch(s.get("cwd"))
             rows.append(row)
         for s in sorted(found.values(), key=lambda s: s.get("startedAt", 0)):
             job = s.get("sessionId", "")[:8]
             row = dict(key="p%d" % s["pid"], win=None, name=s.get("name") or "Unnamed session",
-                       status=s.get("status", ""), active=False)
+                       status=s.get("status", ""), active=False, cwd=s.get("cwd"))
             if self.settings["branch"]:
                 row["branch"] = self.git_branch(s.get("cwd"))
             if s.get("kind") == "interactive":
@@ -397,7 +398,7 @@ class Deck:
             self.toggle(r["header"])
         elif r and "header" in r and c == "e":
             self.rename_section(r["header"])
-        elif r and "header" in r and isinstance(c, str) and c in "x*m":
+        elif r and "header" in r and isinstance(c, str) and c in "x*md":
             self.say("Choose a session first")
         elif c in ("*", "m") and r:
             if not r["win"]:
@@ -414,6 +415,14 @@ class Deck:
             if path:
                 path = os.path.expanduser(path)
                 self.new(path) if os.path.isdir(path) else self.say("No such folder")
+        elif c == "d" and r:
+            cwd = r.get("cwd")
+            if not isinstance(cwd, str) or not cwd:
+                self.say("Folder unknown")
+            elif not os.path.isdir(cwd):
+                self.say("No such folder")
+            else:
+                self.new(cwd)
         elif c == "r":
             self.open_window(claude.command(self.settings, "--resume"), kind="resume")
         elif c == "s":
