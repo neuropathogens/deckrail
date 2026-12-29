@@ -275,7 +275,6 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: "1n2" in d.sidebar(), "the renamed session")
 
         # Section prompt: Option keys are ignored, plain digits and n are kept.
-        self.focus_sidebar()
         d.type("ms1")
         d.type("\x1b1")
         d.type("\x1bn")
