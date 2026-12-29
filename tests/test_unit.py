@@ -350,6 +350,12 @@ class Rows(unittest.TestCase):
         self.assertFalse(self.deck.searching)
         self.assertEqual(self.deck.search, "")
 
+    def test_search_question_mark_does_not_open_help(self):
+        self.deck.key("/")
+        self.deck.key("?")
+        self.assertEqual(self.deck.search, "?")
+        self.assertIsNone(self.deck.help_top)
+
     def test_search_from_header_selects_match(self):
         self.refresh([window("@1", 1, label="API"), window("@2", 2, label="Web UI")], [])
         self.deck.cursor = "section:Sessions"

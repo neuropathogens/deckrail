@@ -17,8 +17,8 @@ SEP = "|#|"
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 STARRED = "Starred"
 BUILT_IN = ["Sessions", "Shells", "Background", "Other windows"]
-HINTS = ["⌥1-9 switch  ⌥n new", "⌥s sidebar", "↑↓ ⏎ open   e rename", "n new  f folder  r resume",
-         "s shell  x close  q quit", "* star  m section  J/K move", ", settings  / search  ? help"]
+HINTS = ["\u23251-9 switch  \u2325n new", "\u2325s sidebar", "\u2191\u2193 \u23ce open  e rename  / find", "n new  f folder  r resume",
+         "s shell  x close  q quit", "* star  m section  J/K move", ", settings  u unread  ? help"]
 HELP = [
     ("Anywhere", [
         "⌥1-9 switch session", "⌥n   new session", "⌥s   toggle focus",
@@ -28,7 +28,7 @@ HELP = [
         "1-9 switch session", "n new  d same  f pick", "r resume   s shell",
         "e rename   x close", "* star  u mark unread", "m move to section",
         "J/K move down/up", "Esc/Tab/→ to session", ", settings   ? help",
-        "/ search sessions", "q quit (keep sessions)",
+        "q quit (keep sessions)",
     ]),
     ("Settings", [
         "↑/k ↓/j  select", "←/h →/l  change",
@@ -445,8 +445,9 @@ class Deck:
             if not shortcut:
                 return
             self.help_top = None
-        elif c == "?":
+        elif c == "?" and not self.searching:
             self.help_top = 0
+            return
         if self.searching and c != curses.KEY_MOUSE:
             if c == "\x1b":
                 self.search = ""
