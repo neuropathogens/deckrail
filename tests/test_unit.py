@@ -350,6 +350,23 @@ class Rows(unittest.TestCase):
         self.assertFalse(self.deck.searching)
         self.assertEqual(self.deck.search, "")
 
+    def test_search_from_header_selects_match(self):
+        self.refresh([window("@1", 1, label="API"), window("@2", 2, label="Web UI")], [])
+        self.deck.cursor = "section:Sessions"
+        self.deck.key("/")
+        self.deck.key("w")
+        self.assertEqual(self.deck.current()["key"], "@2")
+
+    def test_search_clears_on_session_activation(self):
+        self.refresh([window("@1", 1, label="API")], [])
+        self.deck.key("/")
+        self.deck.key("a")
+        item = self.deck.current()
+        with mock.patch.object(tmux, "sessions"), mock.patch.object(self.deck, "to_main"):
+            self.deck.activate(item)
+        self.assertFalse(self.deck.searching)
+        self.assertEqual(self.deck.search, "")
+
     def test_search_escape_restores_all_rows(self):
         self.refresh([window("@1", 1, label="API"), window("@2", 2, label="Web UI")], [])
         self.deck.key("/")
