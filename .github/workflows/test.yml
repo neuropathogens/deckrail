@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
         python: ["3.9", "3.14"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
@@ -21,6 +21,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: ${{ runner.os == 'macOS' && 'brew install tmux' || 'sudo apt-get update && sudo apt-get install -y tmux' }}
+      - if: runner.os == 'macOS'
+        run: brew install tmux
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Install psmux, a tmux for Windows
+        if: runner.os == 'Windows'
+        run: |
+          Invoke-WebRequest https://github.com/psmux/psmux/releases/download/v3.4.0/psmux-v3.4.0-windows-x64.zip -OutFile psmux.zip
+          if ((Get-FileHash psmux.zip).Hash -ne "A66B6BE7C13C6FA0DC3660A267B9E34EAA91A4EB7F07FBD55A0468018BD0F721") { throw "unexpected psmux.zip" }
+          Expand-Archive psmux.zip C:\psmux
+          (Get-ChildItem -Recurse C:\psmux -Filter tmux.exe)[0].DirectoryName >> $env:GITHUB_PATH
       - run: python tests/test_unit.py
       - run: python tests/test_end_to_end.py

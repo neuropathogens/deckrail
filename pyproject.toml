@@ -10,7 +10,8 @@ requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "Paul Wang" }]
 keywords = ["claude-code", "tmux", "tui", "terminal"]
-classifiers = ["Environment :: Console :: Curses", "Operating System :: MacOS", "Operating System :: POSIX :: Linux"]
+classifiers = ["Environment :: Console :: Curses", "Operating System :: MacOS", "Operating System :: POSIX :: Linux",
+               "Operating System :: Microsoft :: Windows :: Windows 11"]
 dynamic = ["version"]
 
 [project.urls]

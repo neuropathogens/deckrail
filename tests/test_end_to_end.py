@@ -1,16 +1,19 @@
 """Drives the real program in a pseudo-terminal, with a stand-in for Claude Code."""
-import fcntl
 import os
-import pty
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
 import unittest
+
+WINDOWS = sys.platform == "win32"
+if not WINDOWS:
+    import fcntl
+    import pty
+    import termios
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 MAIN = os.path.join(TESTS, "..", "src", "deckrail", "__main__.py")
@@ -60,6 +63,9 @@ class Driver:
         return subprocess.run([sys.executable, MAIN, *args], env=self.env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=20)
 
+    def exit_code(self):
+        return self.proc.wait(10)
+
     def wait(self, check, what):
         end = time.time() + 40  # generous, for busy machines
         while time.time() < end:
@@ -67,9 +73,9 @@ class Driver:
                 return
             time.sleep(0.1)
         log = os.path.join(self.home, ".local/state/deckrail/sidebar.log")
-        extra = open(log).read() if os.path.exists(log) else ""
+        extra = open(log, encoding="utf-8").read() if os.path.exists(log) else ""
         raise AssertionError("timed out waiting for %s\nexit code: %s\nlast output: %r\n%s\n%s" % (
-            what, self.proc.poll(), self.output[-300:], self.sidebar(), extra))
+            what, "" if WINDOWS else self.proc.poll(), self.output[-1500 if WINDOWS else -300:], self.sidebar(), extra))
 
     def close(self):
         self.tmux("ui", "kill-server")
@@ -78,14 +84,81 @@ class Driver:
         shutil.rmtree(self.home, ignore_errors=True)
 
 
+class WindowsDriver(Driver):
+    """Windows has no pseudo-terminals in Python, so deckrail runs inside a third psmux server."""
+
+    KEYS = {"\x1b": "Escape", "\n": "Enter", "\x7f": "BSpace"}
+
+    def __init__(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="deck rail (x86) "))  # like Program Files
+        self.project = os.path.join(self.home, "api")
+        os.mkdir(self.project)
+        for name in ("fake_claude.cmd", "fake_claude.py"):
+            shutil.copy(os.path.join(TESTS, name), self.home)
+        self.code = os.path.join(self.home, "exit code")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "PSMUX", "CLAUDE", "DECK"))}
+        self.env.update(USERPROFILE=self.home, DECKRAIL_SOCKET=SOCKET, PYTHONUTF8="1",
+                        DECKRAIL_CLAUDE=os.path.join(self.home, "fake_claude.cmd"),
+                        CLAUDE_CODE_MESSAGING_TOKEN="secret")
+        self.open()
+
+    def open(self):
+        if os.path.exists(self.code):
+            os.remove(self.code)
+        run = ("import os, subprocess, sys\n"
+               "env = {k: v for k, v in os.environ.items() if not k.startswith(('TMUX', 'PSMUX'))}\n"
+               "code = subprocess.call([sys.executable, sys.argv[1]], env=env)\n"
+               "with open(sys.argv[2], 'w') as f:\n"
+               "    f.write(str(code))\n"
+               "input()\n")
+        script = os.path.join(self.home, "run.py")
+        with open(script, "w") as f:
+            f.write(run)
+        self.tmux("outer", "kill-server")
+        self.tmux("outer", "new-session", "-d", "-s", "outer", "-c", self.project, "-x", "110", "-y", "33",
+                  "--", sys.executable, script, MAIN, self.code)
+
+    @property
+    def output(self):
+        return self.tmux("outer", "capture-pane", "-p", "-t", "outer")
+
+    def type(self, text):
+        if text[0] == "\x1b" and len(text) == 2:
+            self.tmux("outer", "send-keys", "-t", "outer", "M-" + text[1])
+            return
+        for c in text:
+            args = [self.KEYS[c]] if c in self.KEYS else ["-l", c]
+            self.tmux("outer", "send-keys", "-t", "outer", *args)
+
+    def tmux(self, layer, *args):
+        return subprocess.run(["tmux", "-u", "-L", SOCKET + "-" + layer, *args], env=self.env, timeout=30,
+                              capture_output=True, encoding="utf-8", errors="replace").stdout
+
+    def exit_code(self):
+        def code():
+            if os.path.exists(self.code):
+                with open(self.code) as f:
+                    return f.read()
+        self.wait(code, "deckrail to exit")
+        return int(code())
+
+    def close(self):
+        for layer in ("outer", "ui", "s"):
+            self.tmux(layer, "kill-server")
+        shutil.rmtree(self.home, ignore_errors=True)
+
+
 class EndToEnd(unittest.TestCase):
     def setUp(self):
-        self.d = Driver()
+        self.d = WindowsDriver() if WINDOWS else Driver()
         self.addCleanup(self.d.close)
 
     def test_a_working_day(self):
         d = self.d
         d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        for layer in "ui", "s":
+            self.assertEqual(d.tmux(layer, "show", "-gv", "status").strip(), "off")
+        d.wait(lambda: d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_width}").strip() == "30", "the width")
         self.assertIn("token=[]", d.tmux("s", "capture-pane", "-p", "-t", "main"))
 
         d.type("\x1bn")
@@ -108,7 +181,7 @@ class EndToEnd(unittest.TestCase):
         d.type("\x1bs")
         d.wait(lambda: d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_active}").strip() == "1", "focus")
         d.type("q")
-        self.assertEqual(d.proc.wait(10), 0)
+        self.assertEqual(d.exit_code(), 0)
         self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 3)
 
         self.assertEqual(d.cli("reload").returncode, 0)

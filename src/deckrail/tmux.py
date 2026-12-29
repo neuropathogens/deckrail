@@ -3,23 +3,34 @@
 `<socket>-ui` holds the layout (sidebar + main pane). `<socket>-s` owns the
 sessions. They are separate so the layout can be restarted without touching
 any running session.
+
+On Windows, tmux is psmux: a tmux for Windows with the same commands. The places
+where it differs are marked with WINDOWS.
 """
+import base64
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import time
 
 SOCKET = os.environ.get("DECKRAIL_SOCKET", "deckrail")
 MIN_VERSION = (3, 4)
 HERE = os.path.dirname(os.path.abspath(__file__))
+WINDOWS = sys.platform == "win32"
+# Options kept on a session's window. psmux shares window options between windows,
+# so there they go on the window's only pane. Formats read both the same way.
+SCOPE = "-p" if WINDOWS else "-w"
 
 
 def run(*cmd):
     # The limit only guards against a hang. A busy machine can need several
     # seconds just to start tmux, and giving up then would break the launch.
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+                              env=clean_env() if WINDOWS else None)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(cmd, 1, "", "%s did not answer" % cmd[0])
     except OSError as e:
@@ -27,14 +38,39 @@ def run(*cmd):
 
 
 def clean_env():
-    return {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+    return {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE", "PSMUX_SESSION", "PSMUX_TARGET_SESSION",
+                                                          "PSMUX_SESSION_NAME", "PSMUX_CONFIG_FILE")}
 
 
 def command(layer):
     """The tmux command line for a layer: "ui" or "s" (sessions)."""
-    conf = {"ui": "ui.conf", "s": "sessions.conf"}[layer]
-    return ["tmux", "-u", "-L", "%s-%s" % (SOCKET, layer),
-            "-f", os.path.join(HERE, "common.conf"), "-f", os.path.join(HERE, conf)]
+    confs = ["common.conf", {"ui": "ui.conf", "s": "sessions.conf"}[layer]]
+    if WINDOWS:
+        del confs[0]  # psmux reads only one: load_common() adds the other
+    return ["tmux", "-u", "-L", "%s-%s" % (SOCKET, layer)] + [
+        a for c in confs for a in ("-f", os.path.join(HERE, c))]
+
+
+def load_common(layer):
+    """Finish setting up a server that was just started."""
+    if WINDOWS:  # loading a file drops the key bindings of the one before, so the layer's own goes last
+        for path in os.path.join(HERE, "common.conf"), command(layer)[-1]:
+            run(*command(layer), "source-file", path)
+
+
+def program(*args):
+    """The last arguments of a tmux command that starts a program in a new pane.
+
+    The program replaces the shell, so the pane's process is the program itself. On
+    Windows it can also be a child of that process.
+    """
+    if not WINDOWS:
+        return ["exec " + " ".join(shlex.quote(a) for a in args)]
+    if any(c in a for a in args for c in "&|<>;`$()%'\""):
+        # psmux would pass these to a shell without quotes. "Program Files (x86)" is enough.
+        script = "& " + " ".join("'%s'" % a.replace("'", "''") for a in args) + "; exit $LASTEXITCODE"
+        args = "powershell", "-NoProfile", "-EncodedCommand", base64.b64encode(script.encode("utf-16-le")).decode()
+    return ["--", *args]
 
 
 def sessions(*args):
@@ -45,19 +81,37 @@ def ui(*args):
     return run(*command("ui"), *args)
 
 
+def detach():
+    """Close the window deckrail is open in. The sessions keep running."""
+    def windows():
+        return {line.split(":")[0] for line in ui("list-clients", "-t", "deck").stdout.splitlines()}
+    before = windows() if WINDOWS else set()
+    for _ in range(10):
+        ui("detach-client", "-s", "deck")
+        if not WINDOWS:
+            return
+        time.sleep(0.2)
+        if not before & windows():  # psmux 3.4.0 sometimes reports success and does nothing
+            return
+
+
 def parse_version(text):
     m = re.search(r"(\d+)\.(\d+)", text)
     return (int(m[1]), int(m[2])) if m else None
 
 
-def problem():
-    """Why tmux can't be used, or None if it can."""
+def problem(require_version=False):
+    """Why tmux can't be used, or None if it can. Doctor requires a known version."""
     need = "deckrail needs tmux %d.%d or newer" % MIN_VERSION
     if not shutil.which("tmux"):
-        hint = "brew install tmux" if sys.platform == "darwin" else "install it with your package manager"
+        hint = {"darwin": "brew install tmux", "win32": "winget install psmux"}.get(
+            sys.platform, "install it with your package manager")
         return "%s (%s)." % (need, hint)
-    text = run("tmux", "-V").stdout.strip()
+    result = run("tmux", "-V")
+    text = result.stdout.strip().split("\n")[0]
     version = parse_version(text)
+    if require_version and (result.returncode or version is None):
+        return "%s, but could not determine the installed version." % need
     if version and version < MIN_VERSION:
         return "%s, but this is %s." % (need, text)
     return None

@@ -18,7 +18,7 @@ The sidebar also lists background sessions, and sessions running in other termin
 
 ## Install
 
-You need macOS or Linux, Python 3.9+, tmux 3.4+ and Claude Code.
+You need Python 3.9+, Claude Code, and tmux 3.4+ on macOS or Linux. For Windows, see [below](#windows-beta).
 
 ```sh
 uv tool install git+https://github.com/neuropathogens/deckrail
@@ -27,6 +27,31 @@ pipx install git+https://github.com/neuropathogens/deckrail
 ```
 
 Then run `deckrail` in your project folder. New sessions start in the folder you ran it from.
+
+### Windows (beta)
+
+You need Windows 11, Python 3.9+, Claude Code, Git, and [psmux](https://github.com/psmux/psmux) 3.4+, which is tmux for Windows. In PowerShell:
+
+```powershell
+winget install psmux
+py -m pip install --user pipx
+py -m pipx ensurepath
+```
+
+Open a new Windows Terminal window, then:
+
+```powershell
+pipx install git+https://github.com/neuropathogens/deckrail
+deckrail doctor
+deckrail
+```
+
+Use `Alt` wherever this page says `⌥`. Differences from macOS and Linux:
+
+- Sessions running in other terminal windows aren't listed.
+- A session that exits with an error closes instead of showing `×`.
+
+The Windows version is new. It is tested automatically with a stand-in for Claude Code, so please [report](https://github.com/neuropathogens/deckrail/issues) anything that goes wrong in real use.
 
 ## Keys
 
@@ -44,21 +69,25 @@ In the sidebar:
 |---|---|
 | `↑` `↓` `Enter` | choose and open |
 | `n` / `f` | new session here / in another folder |
+| `d` | new session in the selected session's folder |
 | `r` | resume an earlier session |
 | `s` | open a shell |
 | `e` / `x` | rename / close |
+| `u` | mark the selected session unread |
 | `*` | star, which moves it to the top |
 | `m` | move to a section you name |
 | `J` `K` | move the session or section down / up |
 | `Enter` on a section | collapse or expand it |
-| `,` | settings |
+| `,` | settings (including Git branch display) |
+| `/` | filter sessions by name; Enter opens a match, Esc clears |
+| `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |
 | `q` | quit; sessions keep running |
 
 You can also click a row, section or setting. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
 
 ## Make it yours
 
-Press `,` to change the name at the top, theme, width, key hints and the permissions new sessions start with. Collapsed sections still show sessions that need you.
+Press `,` to change the name at the top, theme, width, key hints, Git branch display, and the permissions new sessions start with. Collapsed sections still show sessions that need you.
 
 **New session permissions** sets Claude Code's permission mode for sessions you start or resume from deckrail:
 
@@ -85,10 +114,13 @@ Settings are saved in `~/.config/deckrail/config.json`. You can add your own the
 ## Commands
 
 - `deckrail`: open, or come back to running sessions
+- `deckrail doctor`: check tmux, Claude Code, settings and the sidebar crash log without starting sessions or changing files
 - `deckrail reload`: restart the layout without touching sessions
 - `deckrail stop`: end every session and quit
 
 Set `DECKRAIL_CLAUDE` if `claude` isn't on your PATH. If the sidebar crashes it restarts itself and logs to `~/.local/state/deckrail/sidebar.log`.
+
+`doctor` reports all four checks even if one fails, and exits 1 when a problem is found (0 otherwise). A missing config is normal on first run; invalid JSON or ignored settings are reported without renaming or repairing the file. A non-empty sidebar crash log is reported with its path, not its potentially sensitive contents. Both paths honor `XDG_CONFIG_HOME` / `XDG_STATE_HOME` when set.
 
 ## How it works
 

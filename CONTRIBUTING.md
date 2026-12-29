@@ -14,6 +14,8 @@ PYTHONPATH=src python3 tests/test_unit.py                 # fast
 PYTHONPATH=src python3 tests/test_end_to_end.py           # drives the real program
 ```
 
+On Windows, run `$env:PYTHONPATH = "src"` once, then `py tests/test_unit.py` and so on.
+
 The end-to-end test uses a temporary home folder, its own tmux sockets and a stand-in for Claude Code, so it can't affect your sessions. To try changes beside a deckrail you already have open, set `DECKRAIL_SOCKET=dev`.
 
 ## Where things are
@@ -26,6 +28,7 @@ The end-to-end test uses a temporary home folder, its own tmux sockets and a sta
 | `claude.py` | everything that depends on Claude Code |
 | `terminals.py` | bringing other terminal windows to the front |
 | `tmux.py`, `*.conf` | the two tmux servers |
+| `windows.py`, `wincurses.py` | processes and the screen on Windows |
 
 ## Adding a terminal
 

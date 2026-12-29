@@ -6,11 +6,12 @@ unreadable files are skipped.
 """
 import glob
 import json
+import operator
 import os
-import shlex
 import shutil
 
-from deckrail.tmux import run
+from deckrail import windows
+from deckrail.tmux import WINDOWS, program, run
 
 WORKING = {"busy"}
 NEEDS_YOU = {"waiting", "blocked"}
@@ -27,12 +28,12 @@ IDENTITY_VARS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID
 
 def executable():
     return (os.environ.get("DECKRAIL_CLAUDE") or shutil.which("claude")
-            or os.path.expanduser("~/.local/bin/claude"))
+            or os.path.expanduser("~/.local/bin/claude" + (".exe" if WINDOWS else "")))
 
 
 def command(settings, *args):
-    """The shell command that starts a session."""
-    return "exec " + " ".join(shlex.quote(a) for a in [executable(), *settings.claude_args(), *args])
+    """The tmux arguments that start a session."""
+    return program(executable(), *settings.claude_args(), *args)
 
 
 def config_dir():
@@ -48,6 +49,9 @@ class Processes:
     def tty(self, s):
         """The process's tty, "" if it has none, or None if it isn't Claude."""
         key = (s["pid"], s.get("startedAt"))
+        if WINDOWS:  # no ttys, and a number is Claude's only if its process is older than the session
+            born = windows.created(s["pid"])
+            return None if born is None or born > (key[1] or born) + 60000 else ""
         if key not in self.seen:
             out = run("ps", "-o", "tty=,command=", "-p", str(s["pid"])).stdout.split(None, 1)
             is_claude = len(out) == 2 and "claude" in out[1]
@@ -62,7 +66,11 @@ def live_sessions(processes):
         try:
             with open(path, encoding="utf-8") as f:
                 s = json.load(f)
-            os.kill(s["pid"], 0)
+            if WINDOWS:
+                if windows.created(operator.index(s["pid"])) is None:
+                    continue
+            else:
+                os.kill(s["pid"], 0)
         except (OSError, ValueError, KeyError, TypeError, OverflowError):
             continue
         if s.get("nameSource") == "derived":
@@ -71,3 +79,10 @@ def live_sessions(processes):
         if s["tty"] is not None:
             found[s["pid"]] = s
     return found
+
+
+def in_pane(pid, sessions):
+    """The pid of the session running in a pane, given the pane's own process."""
+    if WINDOWS and pid not in sessions:  # claude.cmd starts Claude as a child
+        return windows.descendant(pid, sessions, windows.parents())
+    return pid

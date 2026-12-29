@@ -29,7 +29,7 @@ THEMES = {
 }
 
 DEFAULTS = {"title": "deckrail", "theme": "default", "permissions": "default", "width": 30,
-            "hints": True, "sections": [], "collapsed": [], "themes": {}}
+            "hints": True, "branch": False, "sections": [], "collapsed": [], "themes": {}}
 
 
 def default_path():
@@ -59,6 +59,10 @@ class Settings:
                 self.values = json.load(f)
             if not isinstance(self.values, dict):
                 raise ValueError("not an object")
+            ignored = [key for key in DEFAULTS
+                       if key in self.values and not valid(key, self.values[key])]
+            if ignored:
+                self.warning = ", ".join(ignored) + " ignored"
         except FileNotFoundError:
             pass
         except (OSError, ValueError):

@@ -1,20 +1,21 @@
 """The `deckrail` command."""
 import argparse
+import json
 import os
-import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
 import traceback
 
-from deckrail import __version__, claude, tmux
+from deckrail import __version__, claude, settings, tmux
 from deckrail.settings import Settings
 
 
 def pane(name):
     main = os.path.join(tmux.HERE, "__main__.py")
-    return "exec %s %s %s" % (shlex.quote(sys.executable), shlex.quote(main), name)
+    return tmux.program(sys.executable, main, name)
 
 
 def start():
@@ -37,15 +38,19 @@ def start():
     if tmux.ui("has-session", "-t", "deck").returncode:
         size = shutil.get_terminal_size((160, 45))
         for args in (["new-session", "-d", "-s", "deck", "-c", cwd, "-x", str(size.columns),
-                      "-y", str(size.lines), pane("_sidebar")],
+                      "-y", str(size.lines), *pane("_sidebar")],
                      ["set", "-t", "deck", "@cwd", cwd],
-                     ["split-window", "-h", "-t", "deck:0.0", "-c", cwd, pane("_main")],
+                     ["split-window", "-h", "-t", "deck:0.0", "-c", cwd, *pane("_main")],
                      ["resize-pane", "-t", "deck:0.0", "-x", str(Settings()["width"])]):
+            if tmux.WINDOWS and args[0] == "resize-pane":
+                continue  # the sidebar does it, see Deck.resize()
             r = tmux.ui(*args)
             if r.returncode:
                 tmux.ui("kill-server")
                 print("deckrail could not start: " + r.stderr.strip(), file=sys.stderr)
                 return 1
+            if args[0] == "new-session":
+                tmux.load_common("ui")
     else:
         tmux.ui("set", "-t", "deck", "@cwd", cwd)  # new sessions start where you ran deckrail
     return subprocess.call(tmux.command("ui") + ["attach", "-t", "deck"])
@@ -56,11 +61,12 @@ def main_pane():
     while True:
         if tmux.sessions("has-session", "-t", "main").returncode:
             r = tmux.sessions("new-session", "-d", "-s", "main", "-c", os.getcwd(),
-                              claude.command(Settings()))
+                              *claude.command(Settings()))
             if r.returncode:
                 print("Could not start a session: " + r.stderr.strip())
                 time.sleep(3)
                 continue
+            tmux.load_common("s")
             tmux.sessions("set", "-s", "copy-command", tmux.copy_command())
         subprocess.call(tmux.command("s") + ["attach", "-t", "main"], env=tmux.clean_env())
         time.sleep(1)
@@ -69,6 +75,60 @@ def main_pane():
 def log_path():
     base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     return os.path.join(base, "deckrail", "sidebar.log")
+
+
+def check_config():
+    path = settings.default_path()
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return False, "not a regular file: " + path
+        with open(path, encoding="utf-8") as f:
+            values = json.load(f)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            return False, "cannot read " + path
+        return True, "not found; defaults will be used"
+    except (OSError, ValueError):
+        return False, "cannot read valid JSON from " + path
+    if not isinstance(values, dict):
+        return False, "expected a JSON object in " + path
+    ignored = [key for key in settings.DEFAULTS if key in values and not settings.valid(key, values[key])]
+    if ignored:
+        return False, "invalid settings: " + ", ".join(ignored) + " (" + path + ")"
+    return True, "readable: " + path
+
+
+def check_sidebar_log():
+    path = log_path()
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            return False, "cannot inspect " + path
+        return True, "no crash log found"
+    except OSError:
+        return False, "cannot inspect " + path
+    if not stat.S_ISREG(info.st_mode):
+        return False, "not a regular file: " + path
+    if info.st_size:
+        return False, "sidebar has logged a crash; see " + path
+    return True, "no crashes recorded (empty log)"
+
+
+def doctor():
+    """Report each setup check without starting sessions or changing any files."""
+    bad = tmux.problem(require_version=True)
+    executable = shutil.which(claude.executable())
+    checks = [
+        ("tmux", (not bad, bad or "version %d.%d or newer" % tmux.MIN_VERSION)),
+        ("Claude Code", (bool(executable), executable or
+                         "not found; install it or set DECKRAIL_CLAUDE to its path")),
+        ("config.json", check_config()),
+        ("sidebar.log", check_sidebar_log()),
+    ]
+    for label, (ok, message) in checks:
+        print("%s %s: %s" % ("OK" if ok else "FAIL", label, message))
+    return int(any(not ok for _, (ok, _) in checks))
 
 
 def sidebar_pane():
@@ -82,6 +142,8 @@ def sidebar_pane():
             f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + traceback.format_exc())
         print("The sidebar crashed and will restart. Details: " + log_path())
         time.sleep(2)
+    if tmux.WINDOWS:  # exec would end the pane's process, and the pane with it
+        return sidebar_pane()
     os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
@@ -112,10 +174,13 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="deckrail", description="Many Claude Code sessions in one terminal window.")
     p.add_argument("--version", action="version", version="deckrail " + __version__)
     sub = p.add_subparsers(dest="command", metavar="command")
+    sub.add_parser("doctor", help="check setup and report problems without changing anything")
     sub.add_parser("reload", help="restart the layout; sessions keep running")
     s = sub.add_parser("stop", help="end every session and quit")
     s.add_argument("-y", "--yes", action="store_true", help="don't ask")
     args = p.parse_args(argv)
+    if args.command == "doctor":
+        return doctor()
     bad = tmux.problem()
     if bad:
         print(bad, file=sys.stderr)

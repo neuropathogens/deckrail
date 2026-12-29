@@ -1,14 +1,31 @@
+import base64
+import contextlib
+import io
 import json
+import ntpath
 import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
-from deckrail import claude, sidebar, terminals, tmux
+from deckrail import claude, cli, sidebar, terminals, tmux, wincurses, windows
 from deckrail.settings import Settings
 
 
 class Text(unittest.TestCase):
+    def test_fit_with_no_available_columns(self):
+        self.assertEqual(sidebar.fit("Esc closes help", 0), "")
+
+    def test_default_hints_fit_the_sidebar_width(self):
+        for hint in sidebar.HINTS:
+            self.assertEqual(sidebar.fit(" " + hint, 29).rstrip(), " " + hint)
+        self.assertIn("J/K move", sidebar.HINTS[5])
+        self.assertIn("u unread", sidebar.HINTS[6])
+        self.assertIn("? help", sidebar.HINTS[6])
+
     def test_fit_pads_and_truncates(self):
         self.assertEqual(sidebar.fit("ab", 4), "ab  ")
         self.assertEqual(sidebar.fit("abcdef", 4), "abc…")
@@ -17,14 +34,267 @@ class Text(unittest.TestCase):
         for text in ("日本語テスト", "日本", "a日b本c"):
             self.assertEqual(sidebar.width(sidebar.fit(text, 5)), 5)
 
+    def test_short_wait_times_at_unit_boundaries(self):
+        for elapsed, expected in ((-0.5, "0s"), (0, "0s"), (59.9, "59s"), (60, "1m"),
+                                  (3599, "59m"), (3600, "1h"), (86399, "23h"),
+                                  (86400, "1d"), (1000 * 86400, "999d+")):
+            with self.subTest(elapsed=elapsed):
+                self.assertEqual(sidebar.short_duration(elapsed), expected)
+
     def test_fit_drops_control_characters(self):
         self.assertEqual(sidebar.fit("a\x1b[b\n", 4), "a[b ")
+
+
+class FolderCompletion(unittest.TestCase):
+    def test_directory_only_matches_and_common_prefix(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("project one", "project two", "solo"):
+                os.mkdir(os.path.join(root, name))
+            with open(os.path.join(root, "single-file"), "w"):
+                pass
+            base = root + os.sep
+            self.assertEqual(sidebar.complete_folder(base + "pro"), base + "project ")
+            self.assertEqual(sidebar.complete_folder(base + "project o"), base + "project one" + os.sep)
+            self.assertEqual(sidebar.complete_folder(base + "s"), base + "solo" + os.sep)
+            self.assertEqual(sidebar.complete_folder(base + "missing"), base + "missing")
+            self.assertEqual(sidebar.complete_folder(base + "missing" + os.sep), base + "missing" + os.sep)
+            with mock.patch.dict(os.environ, {"HOME": root, "USERPROFILE": root}):
+                self.assertEqual(sidebar.complete_folder("~/sol"), "~/solo/")
+                self.assertEqual(sidebar.complete_folder("~"), "~" + os.sep)
+
+    def test_windows_slashes_and_case(self):
+        entries = [mock.Mock(), mock.Mock()]
+        entries[0].name, entries[0].is_dir.return_value = "Projects", True
+        entries[1].name, entries[1].is_dir.return_value = "profile.txt", False
+        scan = mock.MagicMock()
+        scan.__enter__.return_value = entries
+        with mock.patch.object(sidebar.os, "path", ntpath), mock.patch.object(sidebar.os, "scandir", return_value=scan) as scandir:
+            self.assertEqual(sidebar.complete_folder(r"C:\work\PRO"), "C:\\work\\Projects\\")
+            scandir.assert_called_with(r"C:\work")
+            self.assertEqual(sidebar.complete_folder("C:/work/pro"), "C:/work/Projects/")
+            scandir.assert_called_with("C:/work")
+
+    def test_prompt_tab_only_when_completion_is_enabled(self):
+        screen = mock.Mock()
+        screen.getmaxyx.return_value = (20, 80)
+        # Windows translates the Tab console event into the same string as curses.
+        win_screen = wincurses.Screen()
+        record = wincurses.InputRecord(type=wincurses.KEY_EVENT)
+        record.event.key = wincurses.KeyEvent(down=True, key=0x09, char="\t")
+        tab = win_screen.translate(record)
+        self.assertEqual(tab, "\t")
+        deck = object.__new__(sidebar.Deck)
+        deck.scr, deck.draw, deck.put = screen, mock.Mock(), mock.Mock()
+        complete = mock.Mock(return_value="~/project/")
+        screen.get_wch.side_effect = [tab, "\n"]
+        self.assertEqual(deck.ask("Folder", "~/pro", complete), "~/project/")
+        complete.assert_called_once_with("~/pro")
+        screen.get_wch.side_effect = [tab, "\n"]
+        self.assertEqual(deck.ask("Name", "untouched"), "untouched")
+        screen.get_wch.side_effect = [tab, "\x1b"]
+        self.assertIsNone(deck.ask("Folder", "~/pro", complete))
+        screen.timeout.assert_called_with(250)
 
 
 class Version(unittest.TestCase):
     def test_parse(self):
         for text, want in (("tmux 3.4", (3, 4)), ("tmux 3.8a", (3, 8)), ("tmux next-3.7", (3, 7)), ("tmux master", None)):
             self.assertEqual(tmux.parse_version(text), want)
+
+
+class Programs(unittest.TestCase):
+    def test_a_program_replaces_the_shell_in_its_pane(self):
+        with mock.patch.object(tmux, "WINDOWS", False):
+            self.assertEqual(tmux.program("/my apps/claude", "--resume"), ["exec '/my apps/claude' --resume"])
+        with mock.patch.object(tmux, "WINDOWS", True):
+            self.assertEqual(tmux.program("C:\\my apps\\claude.exe", "--resume"),
+                             ["--", "C:\\my apps\\claude.exe", "--resume"])
+            shell = tmux.program("C:\\Program Files (x86)\\it's\\claude.exe", "--resume")
+            self.assertEqual(shell[:4], ["--", "powershell", "-NoProfile", "-EncodedCommand"])
+            self.assertEqual(base64.b64decode(shell[4]).decode("utf-16-le"),
+                             "& 'C:\\Program Files (x86)\\it''s\\claude.exe' '--resume'; exit $LASTEXITCODE")
+
+    def test_windows_detaches_until_the_window_is_gone(self):
+        attached, ignore = ["/dev/pts/7: deck [80x24]"], [True, True, False]
+
+        def ui(*args):
+            if args[0] == "detach-client" and not ignore.pop(0):
+                attached[:] = ["/dev/pts/9: deck [80x24]"]  # reopened: not ours to close
+            return mock.Mock(stdout="\n".join(attached))
+
+        with mock.patch.object(tmux, "WINDOWS", True), mock.patch.object(tmux, "ui", ui), \
+             mock.patch.object(tmux.time, "sleep"):
+            tmux.detach()
+        self.assertEqual(ignore, [])
+
+    def test_the_session_nearest_a_pane_is_its_own(self):
+        parent = {2: 1, 3: 2, 4: 3, 9: 8, 8: 9}  # 8 and 9 are a loop, from reused numbers
+        self.assertEqual(windows.descendant(1, [4, 3, 9], parent), 3)
+        self.assertIsNone(windows.descendant(7, [4, 9], parent))
+
+    @unittest.skipUnless(tmux.WINDOWS, "Windows only")
+    def test_windows_processes(self):
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        now = time.time() * 1000
+        self.assertLess(abs(windows.created(child.pid) - now), 30000)
+        self.assertEqual(windows.descendant(os.getpid(), [child.pid], windows.parents()), child.pid)
+        procs = claude.Processes()
+        self.assertEqual(procs.tty({"pid": child.pid, "startedAt": now + 500}), "")
+        self.assertIsNone(procs.tty({"pid": child.pid, "startedAt": now - 3600000}))  # a reused number
+        child.communicate(b"\n")
+        self.assertIsNone(windows.created(child.pid))
+
+
+class WindowsScreen(unittest.TestCase):
+    def setUp(self):
+        self.screen = wincurses.Screen()
+
+    def key(self, char="\0", key=0, down=True):
+        record = wincurses.InputRecord(type=wincurses.KEY_EVENT)
+        record.event.key = wincurses.KeyEvent(down=down, key=key, char=char)
+        return self.screen.translate(record)
+
+    def click(self, buttons, y=3, flags=0):
+        record = wincurses.InputRecord(type=wincurses.MOUSE_EVENT)
+        record.event.mouse = wincurses.MouseEvent(x=1, y=y, buttons=buttons, flags=flags)
+        got = self.screen.translate(record)
+        return got and wincurses.getmouse()[2::2]
+
+    def test_keys(self):
+        self.assertEqual([self.key("a"), self.key("\r"), self.key("\x1b"), self.key("é")], ["a", "\n", "\x1b", "é"])
+        self.assertEqual(self.key(key=0x26), wincurses.KEY_UP)
+        self.assertIsNone(self.key("a", down=False))
+        self.assertIsNone(self.key(key=0x10))                    # Shift alone
+        self.assertEqual(self.key("○", key=0x12, down=False), "○")  # pasted
+
+    def test_mouse(self):
+        self.assertEqual(self.click(1), (3, wincurses.BUTTON1_PRESSED))
+        self.assertIsNone(self.click(1, flags=1))                # moving with the button held
+        self.assertIsNone(self.click(0))
+        self.assertEqual(self.click(1), (3, wincurses.BUTTON1_PRESSED))
+        self.assertEqual(self.click(0x00780000, flags=4)[1], wincurses.BUTTON4_PRESSED)
+        self.assertEqual(self.click(0xff880000, flags=4)[1], wincurses.BUTTON5_PRESSED)
+
+    def test_only_changed_rows_are_drawn(self):
+        wincurses.init_pair(5, 231, 25)
+        self.screen.addstr(0, 0, "one", wincurses.color_pair(5) | wincurses.A_BOLD)
+        self.screen.addstr(1, 0, "two")
+        first = self.screen.frame((3, 20))
+        self.assertIn("\x1b[1;1H\x1b[0;1;38;5;231;48;5;25mone", first)
+        self.assertIn("two", first)
+        self.assertEqual(self.screen.frame((3, 20)), "")
+        self.screen.erase()
+        self.screen.addstr(1, 0, "two")
+        self.assertEqual(self.screen.frame((3, 20)), "\x1b[1;1H\x1b[0m\x1b[K")
+        self.assertIn("two", self.screen.frame((3, 21)))         # a new size redraws everything
+
+
+class Doctor(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = temp.name
+        self.config_dir = os.path.join(self.home, "config", "deckrail")
+        self.state_dir = os.path.join(self.home, "state", "deckrail")
+        self.config = os.path.join(self.config_dir, "config.json")
+        self.log = os.path.join(self.state_dir, "sidebar.log")
+        self.bin = os.path.join(self.home, "bin")
+        os.mkdir(self.bin)
+        self.exe = ".exe" if tmux.WINDOWS else ""
+        for name in ("tmux", "claude"):
+            path = os.path.join(self.bin, name + self.exe)
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\nexit 99\n")
+            os.chmod(path, 0o755)
+        env = mock.patch.dict(os.environ, {
+            "HOME": self.home, "USERPROFILE": self.home, "XDG_CONFIG_HOME": os.path.join(self.home, "config"),
+            "XDG_STATE_HOME": os.path.join(self.home, "state"), "PATH": self.bin,
+            "DECKRAIL_CLAUDE": os.path.join(self.bin, "claude" + self.exe),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def run_doctor(self, version="tmux 3.4", exit_code=0):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+             mock.patch.object(tmux, "run", return_value=mock.Mock(stdout=version, returncode=exit_code)) as run, \
+             mock.patch.object(cli, "Settings", side_effect=AssertionError("doctor must not construct Settings")), \
+             mock.patch.object(cli, "start", side_effect=AssertionError("doctor must not start sessions")), \
+             mock.patch.object(tmux, "ui", side_effect=AssertionError("doctor must not use tmux sessions")), \
+             mock.patch.object(tmux, "sessions", side_effect=AssertionError("doctor must not use tmux sessions")):
+            status = cli.main(["doctor"])
+        self.assertEqual(len(out.getvalue().splitlines()), 4)
+        for call in run.call_args_list:
+            self.assertEqual(call.args, ("tmux", "-V"))
+        return status, out.getvalue()
+
+    def test_missing_config_and_log_are_normal_and_not_created(self):
+        status, out = self.run_doctor()
+        self.assertEqual(status, 0)
+        self.assertIn("OK tmux:", out)
+        self.assertIn("OK Claude Code:", out)
+        self.assertIn("OK config.json:", out)
+        self.assertIn("defaults", out)
+        self.assertIn("OK sidebar.log:", out)
+        self.assertFalse(os.path.exists(self.config_dir))
+        self.assertFalse(os.path.exists(self.state_dir))
+
+    def test_all_problems_reported_without_changes(self):
+        os.unlink(os.path.join(self.bin, "tmux" + self.exe))
+        os.unlink(os.path.join(self.bin, "claude" + self.exe))
+        os.makedirs(self.config_dir)
+        os.makedirs(self.state_dir)
+        with open(self.config, "w") as f:
+            f.write("{")
+        with open(self.log, "w") as f:
+            f.write("synthetic crash detail")
+        status, out = self.run_doctor()
+        self.assertEqual(status, 1)
+        for label in ("tmux", "Claude Code", "config.json", "sidebar.log"):
+            self.assertIn("FAIL " + label + ":", out)
+        self.assertIn(self.log, out)
+        self.assertNotIn("synthetic crash detail", out)
+        self.assertEqual(os.listdir(self.config_dir), ["config.json"])
+        self.assertEqual(os.listdir(self.state_dir), ["sidebar.log"])
+        with open(self.config) as f:
+            self.assertEqual(f.read(), "{")
+        with open(self.log) as f:
+            self.assertEqual(f.read(), "synthetic crash detail")
+
+    def test_unusable_tmux_version(self):
+        for version, code in (("tmux 3.3", 0), ("unknown", 0), ("", 1)):
+            with self.subTest(version=version, code=code):
+                status, out = self.run_doctor(version, code)
+                self.assertEqual(status, 1)
+                self.assertIn("FAIL tmux:", out)
+                self.assertIn("OK Claude Code:", out)
+
+    def test_config_invalid_and_valid(self):
+        os.makedirs(self.config_dir)
+        os.makedirs(self.state_dir)
+        with open(self.log, "w"):
+            pass
+        for data, expected in ((b"[]", 1), (b'{"width": 2}', 1), (b"\xff", 1), (b'{"width": 30}', 0)):
+            with self.subTest(data=data):
+                with open(self.config, "wb") as f:
+                    f.write(data)
+                status, out = self.run_doctor()
+                self.assertEqual(status, expected)
+                self.assertIn(("OK" if not expected else "FAIL") + " config.json:", out)
+                self.assertIn("OK sidebar.log:", out)
+                with open(self.config, "rb") as f:
+                    self.assertEqual(f.read(), data)
+                self.assertFalse(os.path.exists(self.config + ".broken"))
+
+    def test_config_and_log_directories_are_reported_as_problems(self):
+        os.makedirs(self.config)
+        os.makedirs(self.log)
+        status, out = self.run_doctor()
+        self.assertEqual(status, 1)
+        self.assertIn("FAIL config.json:", out)
+        self.assertIn("FAIL sidebar.log:", out)
+        self.assertTrue(os.path.isdir(self.config))
+        self.assertTrue(os.path.isdir(self.log))
 
 
 class Sessions(unittest.TestCase):
@@ -42,6 +312,7 @@ class Sessions(unittest.TestCase):
         self.assertEqual(list(found), [os.getpid()])
         self.assertEqual(found[os.getpid()]["name"], "New session")
 
+    @unittest.skipIf(tmux.WINDOWS, "Windows has no ps; see test_windows_processes")
     def test_reused_pid_is_not_a_session(self):
         for out, want in (("ttys001 /bin/claude\n", "ttys001"), ("?? claude\n", ""), ("? claude\n", ""),
                           ("ttys001 vim\n", None), ("", None)):
@@ -86,6 +357,67 @@ class Rows(unittest.TestCase):
         self.assertFalse(self.deck.nav)
         self.deck.key("\x1b")
         self.assertEqual(len([r for r in self.deck.nav if "name" in r]), 2)
+    def help_lines(self, height=24):
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (height, 24)
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        return [call.args[2].strip() for call in self.deck.scr.addstr.call_args_list]
+
+    def test_help_fits_small_sidebar_without_hints(self):
+        self.deck.settings["hints"] = False
+        self.deck.key("?")
+        lines = self.help_lines()
+        self.assertIn("Esc closes help", lines[0])
+        self.assertIn("u mark unread", "\n".join(lines))
+        self.assertIn("d same", "\n".join(lines))
+        self.assertIn("Alt+1-9 switch session" if tmux.WINDOWS else "⌥1-9 switch session", lines)
+        self.assertIn("J/K move down/up", lines)
+        self.assertIn("Esc or , or q  back", lines)
+        self.assertNotIn("…", "".join(lines))
+        with mock.patch.object(self.deck, "to_main") as focus:
+            self.deck.key("\x1b")
+            focus.assert_not_called()
+        self.assertIsNone(self.deck.help_top)
+
+    def test_short_help_scrolls_and_resets_after_resize(self):
+        self.deck.key("?")
+        self.assertIn("↑↓ scroll", self.help_lines(10)[0])
+        for _ in range(24):
+            self.deck.key("j")
+        self.assertEqual(self.help_lines(10)[-1], "Esc or , or q  back")
+        self.deck.key("k")
+        self.assertNotIn("Esc or , or q  back", self.help_lines(10))
+        self.assertEqual(self.help_lines()[1], "Anywhere")
+
+    def test_help_consumes_keys_and_returns_to_settings(self):
+        self.deck.key(",")
+        self.deck.key("j")
+        self.deck.key("?")
+        self.deck.key("j")
+        self.assertIsNotNone(self.deck.help_top)
+        self.deck.key("\x1b")
+        self.assertIsNone(self.deck.help_top)
+        self.assertEqual(self.deck.editing, 1)
+        self.deck.key("k")
+        self.assertEqual(self.deck.editing, 0)
+
+    def test_global_new_session_from_help(self):
+        self.deck.key("?")
+        with mock.patch.object(self.deck, "new") as new:
+            self.deck.key("n")
+            new.assert_called_once_with()
+        self.assertIsNone(self.deck.help_top)
+
+    def test_forwarded_digit_from_settings_help(self):
+        self.deck.rows = [{"win": "@1"}]
+        self.deck.key(",")
+        self.deck.key("?")
+        with mock.patch.object(self.deck, "activate") as activate:
+            self.deck.key("1")
+            activate.assert_called_once_with(self.deck.rows[0])
+        self.assertIsNone(self.deck.help_top)
+        self.assertIsNone(self.deck.editing)
 
     def test_groups_in_order(self):
         rows = self.refresh(
@@ -106,6 +438,210 @@ class Rows(unittest.TestCase):
         for status, unread in (("idle", set()), ("busy", set()), ("idle", {"@2"}), ("busy", set())):
             self.refresh(windows, [{"pid": 1, "status": status}, {"pid": 2, "status": status}])
             self.assertEqual(self.deck.unread, unread)
+
+    def session_lines(self, width=30):
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (24, width)
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        lines = {}
+        for call in self.deck.scr.addstr.call_args_list:
+            y, x, text, _ = call.args
+            row = self.deck.hit.get(y)
+            if isinstance(row, dict) and "name" in row:
+                lines.setdefault(row["key"], {})[x] = text
+        return lines
+
+    def test_wait_duration_grows_without_losing_name_start_or_shortcut(self):
+        windows = [window("@1", 1, label="長いproject name with many characters", active="1"),
+                   window("@2", 2, label="another project")]
+        sessions = [{"pid": 1, "status": "waiting"}, {"pid": 2, "status": "blocked"}]
+        with mock.patch.object(sidebar.time, "monotonic") as clock:
+            clock.return_value = 100
+            self.refresh(windows, sessions)
+            self.assertTrue(self.session_lines()["@1"][3].endswith(" 0s"))
+            clock.return_value = 110
+            self.assertTrue(self.session_lines()["@1"][3].endswith(" 10s"))
+            clock.return_value = 400
+            self.refresh(windows, sessions)
+            rows = self.session_lines()
+            self.assertTrue(rows["@1"][3].startswith("長いproject"))
+            self.assertTrue(rows["@1"][3].endswith(" 5m"))
+            self.assertEqual(sidebar.width(rows["@1"][3]), 23)
+            self.assertEqual(rows["@1"][0], " ! ")
+            self.assertEqual(rows["@1"][26], " 1 ")
+            self.assertTrue(rows["@2"][3].endswith(" 5m"))
+            clock.return_value = 7300
+            self.assertTrue(self.session_lines()["@1"][3].endswith(" 2h"))
+
+    def test_wait_duration_for_external_and_background_sessions_at_narrow_width(self):
+        sessions = [{"pid": 1, "name": "background job", "kind": "background",
+                     "sessionId": "background-1", "status": "waiting"},
+                    {"pid": 2, "name": "long external name", "status": "blocked"}]
+        with mock.patch.object(sidebar.time, "monotonic") as clock:
+            clock.return_value = 100
+            self.refresh([], sessions)
+            clock.return_value += 120
+            rows = self.session_lines(width=20)
+            self.assertTrue(rows["p1"][3].startswith("backgrou"))
+            self.assertTrue(rows["p2"][3].startswith("long ext"))
+            for key in ("p1", "p2"):
+                self.assertTrue(rows[key][3].endswith(" 2m"))
+                self.assertEqual(sidebar.width(rows[key][3]), 13)
+            # For a temporarily undersized terminal, the name takes priority.
+            self.assertTrue(self.session_lines(width=11)["p1"][3].startswith("bac"))
+
+    def test_wait_duration_restarts_when_status_changes_or_session_disappears(self):
+        windows = [window("@1", 1, label="first"), window("@2", 2, label="second")]
+        with mock.patch.object(sidebar.time, "monotonic") as clock:
+            for now, status1, status2, want1, want2 in (
+                    (0, "waiting", "busy", "0s", None),
+                    (60, "waiting", "blocked", "1m", "0s"),
+                    (120, "blocked", "blocked", "0s", "1m"),
+                    (180, "idle", "blocked", None, "2m"),
+                    (240, "waiting", "blocked", "0s", "3m")):
+                clock.return_value = now
+                self.refresh(windows, [{"pid": 1, "status": status1}, {"pid": 2, "status": status2}])
+                for key, name, want in (("@1", "first", want1), ("@2", "second", want2)):
+                    text = self.session_lines()[key][3].rstrip()
+                    if want is None:
+                        self.assertEqual(text, name)
+                    else:
+                        self.assertTrue(text.endswith(" " + want), text)
+            clock.return_value += 60
+            self.refresh(windows[1:], [{"pid": 2, "status": "blocked"}])
+            clock.return_value += 60
+            self.refresh(windows, [{"pid": 1, "status": "waiting"}, {"pid": 2, "status": "blocked"}])
+            self.assertTrue(self.session_lines()["@1"][3].endswith(" 0s"))
+            self.assertTrue(self.session_lines()["@2"][3].endswith(" 5m"))
+
+    def test_git_branch_is_optional_and_cached_by_working_directory(self):
+        self.deck.settings["branch"] = True
+        session = [{"pid": 1, "cwd": "/project"}]
+        with mock.patch.object(sidebar.subprocess, "run", return_value=mock.Mock(stdout="main\n")) as git:
+            self.refresh([window("@1", 1, active="1")], session)
+            self.assertEqual(self.deck.rows[0]["branch"], "main")
+
+            self.refresh([window("@1", 1, active="1")], session)
+            self.assertEqual(git.call_count, 1)
+
+    def test_clicking_git_branch_activates_its_session(self):
+        writes = []
+
+        class Screen:
+            def getmaxyx(self):
+                return 30, 80
+
+            def erase(self):
+                pass
+
+            def addstr(self, y, x, text, attr):
+                writes.append((y, text))
+
+            def refresh(self):
+                pass
+
+        self.deck.scr = Screen()
+        self.deck.settings["branch"] = True
+        with mock.patch.object(sidebar.subprocess, "run", return_value=mock.Mock(stdout="main\n")):
+            self.refresh([window("@1", 1, active="1")], [{"pid": 1, "cwd": "/project"}])
+        with mock.patch.object(sidebar.curses, "color_pair", return_value=0):
+            self.deck.draw()
+        row = self.deck.rows[0]
+        branch_y = next(y for y, text in writes if text.startswith("  main"))
+
+        with mock.patch.object(sidebar.curses, "getmouse", return_value=(0, 0, branch_y, 0,
+                                                                           sidebar.curses.BUTTON1_CLICKED)), \
+             mock.patch.object(self.deck, "activate") as activate:
+            self.deck.key(sidebar.curses.KEY_MOUSE)
+
+        activate.assert_called_once_with(row)
+
+    def test_mark_unread_stays_until_session_is_opened(self):
+        windows = [window("@1", 1, active="1"), window("@2", 2)]
+        self.refresh(windows, [{"pid": 1}, {"pid": 2}])
+        self.deck.cursor = "@1"
+
+        self.deck.key("u")
+        self.assertEqual(self.deck.unread, {"@1"})
+
+        self.refresh(windows, [{"pid": 1}, {"pid": 2}])
+        self.assertEqual(self.deck.unread, {"@1"})
+
+        with mock.patch.object(tmux, "sessions"), mock.patch.object(tmux, "ui"):
+            self.deck.activate(self.deck.rows[0])
+        self.assertEqual(self.deck.unread, set())
+
+    def test_f_opens_the_completed_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "solo")
+            os.mkdir(target)
+            screen = mock.Mock()
+            screen.getmaxyx.return_value = (20, 80)
+            screen.get_wch.side_effect = ["s", "o", "l", "\t", "\n"]
+            self.deck.scr = screen
+            with mock.patch.dict(os.environ, {"HOME": root, "USERPROFILE": root}), \
+                 mock.patch.object(self.deck, "draw"), mock.patch.object(self.deck, "put"), \
+                 mock.patch.object(self.deck, "new") as new:
+                self.deck.key("f")
+            new.assert_called_once()
+            self.assertEqual(os.path.normpath(new.call_args.args[0]), os.path.normpath(target))
+
+    def test_d_opens_session_in_selected_sessions_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            dirs = {}
+            for name in ("tmux", "attached", "background", "external"):
+                dirs[name] = os.path.join(root, name)
+                os.mkdir(dirs[name])
+            sessions = [
+                {"pid": 1, "cwd": dirs["tmux"]},
+                {"pid": 4, "cwd": dirs["attached"], "kind": "background", "sessionId": "attach12-3456"},
+                {"pid": 2, "cwd": dirs["background"], "kind": "background", "sessionId": "bg-1"},
+                {"pid": 3, "cwd": dirs["external"], "kind": "interactive", "entrypoint": "cli", "tty": "ttys002"},
+            ]
+            self.refresh([window("@1", 1, active="1"), window("@2", 99, job="attach12")], sessions)
+            for key, want in (("@1", dirs["tmux"]), ("@2", dirs["attached"]),
+                              ("p2", dirs["background"]), ("p3", dirs["external"])):
+                with self.subTest(key=key):
+                    self.deck.cursor = key
+                    with mock.patch.object(tmux, "sessions", return_value=mock.Mock(returncode=0, stdout="@9\n")) as tm, \
+                         mock.patch.object(tmux, "ui") as ui:
+                        self.deck.key("d")
+                    self.assertEqual(tm.call_args_list[0], mock.call(
+                        "new-window", "-t", "main:", "-c", want, "-P", "-F", "#{window_id}",
+                        *claude.command(self.deck.settings)))
+                    self.assertEqual(self.deck.cursor, "@9")
+                    ui.assert_called_once_with("select-pane", "-t", "deck:0.1")
+
+    def test_d_reports_missing_or_invalid_cwd(self):
+        for session in ({"pid": 1}, {"pid": 1, "cwd": None}, {"pid": 1, "cwd": ""}, {"pid": 1, "cwd": 123}):
+            with self.subTest(session=session):
+                self.refresh([window("@1", 1, active="1")], [session])
+                self.deck.cursor = "@1"
+                with mock.patch.object(self.deck, "new") as new:
+                    self.deck.key("d")
+                    new.assert_not_called()
+                self.assertEqual(self.deck.msg, "Folder unknown")
+
+    def test_d_reports_deleted_folder(self):
+        with tempfile.TemporaryDirectory() as parent:
+            gone = os.path.join(parent, "deleted")
+            os.mkdir(gone)
+            os.rmdir(gone)
+            self.refresh([window("@1", 1, active="1")], [{"pid": 1, "cwd": gone}])
+            self.deck.cursor = "@1"
+            with mock.patch.object(self.deck, "new") as new:
+                self.deck.key("d")
+                new.assert_not_called()
+            self.assertEqual(self.deck.msg, "No such folder")
+
+    def test_d_on_section_header_asks_for_a_session(self):
+        self.refresh([window("@1", 1, active="1")], [{"pid": 1}])
+        self.deck.cursor = "section:Sessions"
+        with mock.patch.object(self.deck, "new") as new:
+            self.deck.key("d")
+            new.assert_not_called()
+        self.assertEqual(self.deck.msg, "Choose a session first")
 
 
     def visible(self):
@@ -137,6 +673,14 @@ class Rows(unittest.TestCase):
         self.assertEqual(sidebar.ordered(["Sessions", "Work", "Starred", "Shells"], ["Shells", "Sessions"]),
                          ["Starred", "Work", "Shells", "Sessions"])
 
+    def test_git_branch_setting_is_off_by_default_and_can_be_enabled(self):
+        self.assertFalse(self.deck.settings["branch"])
+        with mock.patch.object(sidebar.subprocess, "run") as git:
+            self.refresh([window("@1", 1, active="1")], [{"pid": 1, "cwd": "/project"}])
+            git.assert_not_called()
+        self.deck.change("branch", 1)
+        self.assertTrue(self.deck.settings["branch"])
+
 
 class Preferences(unittest.TestCase):
     def load(self, text):
@@ -152,6 +696,30 @@ class Preferences(unittest.TestCase):
         self.assertEqual((s["width"], s["permissions"], s["collapsed"], s["hints"]), (30, "default", [], True))
         self.assertEqual(s.theme(), s.themes()["default"])
 
+    def test_invalid_setting_warns_without_rewriting(self):
+        original = '{"width": 500}'
+        s = self.load(original)
+        self.assertEqual(s["width"], 30)
+        self.assertEqual(s.warning, "width ignored")
+        with open(self.path) as f:
+            self.assertEqual(f.read(), original)
+
+    def test_invalid_settings_warn_in_default_order(self):
+        s = self.load('{"hints": 1, "width": 500, "permissions": "yolo", "unknown": 0}')
+        self.assertEqual(s.warning, "permissions, width, hints ignored")
+        self.assertEqual((s["permissions"], s["width"], s["hints"]), ("default", 30, True))
+
+    def test_invalid_permission_name_visible_in_narrow_sidebar(self):
+        s = self.load('{"width": 20, "permissions": "yolo"}')
+        self.assertIn("permissions", sidebar.fit(" " + s.warning, s["width"] - 1))
+        self.assertEqual(s.claude_args(), [])
+
+    def test_valid_and_missing_settings_do_not_warn(self):
+        for text in ("{}", '{"width": 48, "hints": false}', '{"unknown": 0}'):
+            with self.subTest(text=text):
+                self.assertEqual(self.load(text).warning, "")
+        self.assertEqual(Settings(self.path + ".absent").warning, "")
+
     def test_broken_file_is_kept(self):
         s = self.load("{oops")
         s["width"] = 40
@@ -166,9 +734,10 @@ class Preferences(unittest.TestCase):
     def test_permissions_only_pass_a_flag_when_chosen(self):
         s = self.load("{}")
         with mock.patch.dict(os.environ, DECKRAIL_CLAUDE="/my apps/claude"):
-            self.assertEqual(claude.command(s), "exec '/my apps/claude'")
+            self.assertEqual(claude.command(s), tmux.program("/my apps/claude"))
             s["permissions"] = "auto"
-            self.assertEqual(claude.command(s, "--resume"), "exec '/my apps/claude' --permission-mode auto --resume")
+            self.assertEqual(claude.command(s, "--resume"),
+                             tmux.program("/my apps/claude", "--permission-mode", "auto", "--resume"))
 
 
 class Focus(unittest.TestCase):
