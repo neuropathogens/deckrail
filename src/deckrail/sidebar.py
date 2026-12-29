@@ -27,7 +27,7 @@ HELP = [
         "↑/k ↓/j  select", "Enter    open/toggle", "Space toggle section",
         "1-9 switch session", "n new  d same  f pick", "r resume   s shell",
         "e rename   x close", "* star  u mark unread", "m move to section",
-        "J/K move down/up", "Esc/Tab/→ to session", ", settings   ? help",
+        "J/K move down/up", "Esc/Tab/→ to session", ", settings   / search",
         "q quit (keep sessions)",
     ]),
     ("Settings", [
