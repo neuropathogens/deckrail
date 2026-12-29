@@ -91,7 +91,7 @@ class FolderCompletion(unittest.TestCase):
         complete.assert_called_once_with("~/pro")
         screen.get_wch.side_effect = [tab, "\n"]
         self.assertEqual(deck.ask("Name", "untouched"), "untouched")
-        screen.get_wch.side_effect = [tab, "\x1b"]
+        screen.get_wch.side_effect = [tab, "\x1b", sidebar.curses.error("no input")]
         self.assertIsNone(deck.ask("Folder", "~/pro", complete))
         screen.timeout.assert_called_with(250)
 
@@ -187,6 +187,15 @@ class WindowsScreen(unittest.TestCase):
         self.screen.addstr(1, 0, "two")
         self.assertEqual(self.screen.frame((3, 20)), "\x1b[1;1H\x1b[0m\x1b[K")
         self.assertIn("two", self.screen.frame((3, 21)))         # a new size redraws everything
+
+    def test_unget_wch_and_ungetch_return_keys_before_reading_console(self):
+        self.addCleanup(wincurses.pending.clear)
+        self.screen.console = mock.Mock()
+        wincurses.unget_wch("a")
+        wincurses.ungetch(wincurses.KEY_DOWN)
+        self.assertEqual(self.screen.get_wch(), wincurses.KEY_DOWN)
+        self.assertEqual(self.screen.get_wch(), "a")
+        self.screen.console.read.assert_not_called()
 
 
 class Doctor(unittest.TestCase):
@@ -444,6 +453,9 @@ class Rows(unittest.TestCase):
         self.deck.key("?")
         with mock.patch.object(self.deck, "new") as new:
             self.deck.key("n")
+            new.assert_not_called()
+            self.assertIsNotNone(self.deck.help_top)
+            self.deck.key("\x1bn")
             new.assert_called_once_with()
         self.assertIsNone(self.deck.help_top)
 
@@ -453,9 +465,48 @@ class Rows(unittest.TestCase):
         self.deck.key("?")
         with mock.patch.object(self.deck, "activate") as activate:
             self.deck.key("1")
+            activate.assert_not_called()
+            self.assertIsNotNone(self.deck.help_top)
+            self.assertEqual(self.deck.editing, 0)
+            self.deck.key("\x1b1")
             activate.assert_called_once_with(self.deck.rows[0])
         self.assertIsNone(self.deck.help_top)
         self.assertIsNone(self.deck.editing)
+
+    def test_option_shortcuts_and_plain_keys_on_list_and_settings(self):
+        self.refresh([window("@1", 1, label="one"), window("@2", 2, label="two")], [])
+        with mock.patch.object(self.deck, "activate") as activate, \
+             mock.patch.object(self.deck, "new") as new:
+            for key, idx in (("1", 0), ("2", 1), ("\x1b1", 0), ("\x1b2", 1)):
+                self.deck.key(key)
+                activate.assert_called_with(self.deck.rows[idx])
+            self.deck.key("n")
+            self.deck.key("\x1bn")
+            self.assertEqual(new.call_count, 2)
+        self.deck.key(",")
+        with mock.patch.object(self.deck, "activate") as activate, \
+             mock.patch.object(self.deck, "new") as new:
+            self.deck.key("1")
+            self.deck.key("n")
+            activate.assert_not_called()
+            new.assert_not_called()
+            self.assertEqual(self.deck.editing, 0)
+            self.deck.key("\x1b1")
+            activate.assert_called_once_with(self.deck.rows[0])
+            self.assertIsNone(self.deck.editing)
+            self.deck.key(",")
+            self.deck.key("\x1bn")
+            new.assert_called_once_with()
+            self.assertIsNone(self.deck.editing)
+
+    def test_search_ignores_option_shortcuts_and_accepts_plain_digits_and_n(self):
+        self.refresh([window("@1", 1, label="api-1n"), window("@2", 2, label="web")], [])
+        self.deck.key("/")
+        for c in ("1", "\x1b1", "\x1b9", "\x1bn", "n"):
+            self.deck.key(c)
+        self.assertTrue(self.deck.searching)
+        self.assertEqual(self.deck.search, "1n")
+        self.assertEqual([r["name"] for r in self.deck.nav if "name" in r], ["api-1n"])
 
     def test_groups_in_order(self):
         rows = self.refresh(
@@ -845,6 +896,110 @@ class Preferences(unittest.TestCase):
             s["permissions"] = "auto"
             self.assertEqual(claude.command(s, "--resume"),
                              tmux.program("/my apps/claude", "--permission-mode", "auto", "--resume"))
+
+
+class OptionKeys(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.deck = sidebar.Deck(mock.Mock(), Settings(d.name + "/config.json"))
+        self.deck.scr.getmaxyx.return_value = (24, 80)
+
+    def test_shortcut_key_recognizes_only_forwarded_option_shortcuts(self):
+        for ch in "123456789n":
+            with self.subTest(ch=ch):
+                self.assertEqual(sidebar.shortcut_key("\x1b" + ch), ch)
+                self.assertIsNone(sidebar.shortcut_key(ch))
+        for bad in ("\x1b", "\x1b0", "\x1bx", "\x1b12", "", None, sidebar.curses.KEY_DOWN):
+            with self.subTest(bad=bad):
+                self.assertIsNone(sidebar.shortcut_key(bad))
+
+    def test_read_key_combines_escape_shortcuts_and_restores_timeout(self):
+        for wait in (250, -1):
+            for ch in ("1", "9", "n"):
+                with self.subTest(wait=wait, ch=ch):
+                    screen = mock.Mock()
+                    screen.get_wch.side_effect = ["\x1b", ch]
+                    self.assertEqual(sidebar.read_key(screen, wait), "\x1b" + ch)
+                    self.assertEqual(screen.timeout.call_args_list, [mock.call(25), mock.call(wait)])
+
+    def test_read_key_preserves_bare_escape_and_restores_timeout_on_error(self):
+        screen = mock.Mock()
+        screen.get_wch.side_effect = ["\x1b", sidebar.curses.error("no input")]
+        self.assertEqual(sidebar.read_key(screen, 250), "\x1b")
+        self.assertEqual(screen.timeout.call_args_list, [mock.call(25), mock.call(250)])
+
+        screen = mock.Mock()
+        screen.get_wch.side_effect = ["\x1b", KeyboardInterrupt()]
+        with self.assertRaises(KeyboardInterrupt):
+            sidebar.read_key(screen, -1)
+        self.assertEqual(screen.timeout.call_args_list, [mock.call(25), mock.call(-1)])
+
+    def test_read_key_pushes_back_unrelated_keys(self):
+        for nxt, fn_name in (("a", "unget_wch"), ("\x1b", "unget_wch"), (sidebar.curses.KEY_DOWN, "ungetch")):
+            with self.subTest(nxt=nxt):
+                screen = mock.Mock()
+                screen.get_wch.side_effect = ["\x1b", nxt]
+                with mock.patch.object(sidebar.curses, fn_name) as push:
+                    self.assertEqual(sidebar.read_key(screen, 250), "\x1b")
+                    push.assert_called_once_with(nxt)
+                self.assertEqual(screen.timeout.call_args_list, [mock.call(25), mock.call(250)])
+
+    def test_read_key_returns_plain_key_without_changing_timeout(self):
+        for ch in ("1", "n", "a"):
+            screen = mock.Mock()
+            screen.get_wch.return_value = ch
+            self.assertEqual(sidebar.read_key(screen, 250), ch)
+            screen.timeout.assert_not_called()
+
+    def test_ask_ignores_option_shortcuts_and_keeps_plain_digits_and_n(self):
+        keys = ["\x1b", "1", "a", "1", "\x1b", "9", "9", "\x1b", "n", "n", "\n"]
+        self.deck.scr.get_wch.side_effect = keys
+        with mock.patch.object(self.deck, "draw"), mock.patch.object(self.deck, "put"):
+            self.assertEqual(self.deck.ask("Prompt"), "a19n")
+        self.assertEqual(self.deck.scr.timeout.call_args_list[-1], mock.call(250))
+
+        self.deck.scr.get_wch.side_effect = ["\x1b", "1", "\x1b", sidebar.curses.error("no input")]
+        with mock.patch.object(self.deck, "draw"), mock.patch.object(self.deck, "put"):
+            self.assertIsNone(self.deck.ask("Prompt", "keep"))
+
+    def test_rename_section_and_folder_prompts_ignore_option_shortcuts(self):
+        with mock.patch.object(claude, "live_sessions", return_value={}), \
+             mock.patch.object(tmux, "sessions", return_value=mock.Mock(
+                 stdout=window("@1", 1, active="1", section="Work", label="x"))):
+            self.deck.refresh()
+
+        with mock.patch.object(self.deck, "draw"), mock.patch.object(self.deck, "put"):
+            # Rename session
+            self.deck.cursor = "@1"
+            self.deck.scr.get_wch.side_effect = ["\x1b", "1", "2", "\x1b", "n", "n", "\n"]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("e")
+            tm.assert_called_once_with("set", tmux.SCOPE, "-t", "@1", "@label", "x2n")
+
+            # Move to section
+            self.deck.scr.get_wch.side_effect = ["\x1b", "2", "1", "\x1b", "n", "n", "\n"]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("m")
+            self.assertEqual(tm.call_args_list[0], mock.call("set", tmux.SCOPE, "-t", "@1", "@section", "Work1n"))
+
+            # Rename section
+            self.deck.cursor = "section:Work"
+            self.deck.scr.get_wch.side_effect = ["\x1b", "3", "9", "\x1b", "n", "n", "\n"]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("e")
+            tm.assert_called_once_with("set", tmux.SCOPE, "-t", "@1", "@section", "Work9n")
+
+            # Folder prompt
+            with tempfile.TemporaryDirectory() as root:
+                target = os.path.join(root, "dir1n")
+                os.mkdir(target)
+                self.deck.scr.get_wch.side_effect = [
+                    "\x7f", "\x7f", *list(root + os.sep), "\x1b", "1", "d", "i", "r", "\x1b", "n", "1", "n", "\n",
+                ]
+                with mock.patch.object(self.deck, "new") as new:
+                    self.deck.key("f")
+                new.assert_called_once_with(target)
 
 
 class Focus(unittest.TestCase):

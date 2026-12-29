@@ -24,6 +24,7 @@ OUTPUT_MODE = 0x01 | 0x04        # understand escape codes
 
 pairs = {0: (-1, -1)}
 mouse = (0, 0, 0, 0, 0)
+pending = []
 
 
 class error(Exception):
@@ -58,6 +59,13 @@ def color_pair(n):
 
 def getmouse():
     return mouse
+
+
+def unget_wch(ch):
+    pending.append(ch)
+
+
+ungetch = unget_wch
 
 
 def ignore(*args):
@@ -137,6 +145,8 @@ class Screen:
 
     # ---- input ------------------------------------------------------------
     def get_wch(self):
+        if pending:
+            return pending.pop()
         end = None if self.wait < 0 else time.monotonic() + self.wait / 1000
         while True:
             left = -1 if end is None else max(0, int((end - time.monotonic()) * 1000))

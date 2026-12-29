@@ -18,6 +18,8 @@ else:
 
 SEP = "|#|"
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SHORTCUTS = "123456789n"
+ESCAPE_TIMEOUT = 25
 STARRED = "Starred"
 BUILT_IN = ["Sessions", "Shells", "Background", "Other windows"]
 HINTS = ["\u23251-9 switch  \u2325n new", "\u2325s sidebar", "\u2191\u2193 \u23ce open  e rename  / find", "n new  f folder  r resume",
@@ -58,6 +60,34 @@ def notify(name, waiting):
     else:
         return
     threading.Thread(target=tmux.run, args=command, daemon=True).start()
+
+
+def shortcut_key(c):
+    """Return the digit or 'n' for a forwarded Option shortcut, else None."""
+    if isinstance(c, str) and len(c) == 2 and c[0] == "\x1b" and c[1] in SHORTCUTS:
+        return c[1]
+    return None
+
+
+def read_key(scr, wait=250):
+    """Read one key, preserving Escape-prefixed global shortcuts from tmux."""
+    c = scr.get_wch()
+    if c != "\x1b":
+        return c
+    scr.timeout(ESCAPE_TIMEOUT)
+    try:
+        nxt = scr.get_wch()
+    except curses.error:
+        return c
+    finally:
+        scr.timeout(wait)
+    if isinstance(nxt, str) and nxt in SHORTCUTS:
+        return "\x1b" + nxt
+    if isinstance(nxt, str) and hasattr(curses, "unget_wch"):
+        curses.unget_wch(nxt)
+    elif isinstance(nxt, int) and hasattr(curses, "ungetch"):
+        curses.ungetch(nxt)
+    return c
 
 
 def width(s):
@@ -441,8 +471,10 @@ class Deck:
                 self.put(h - 1, 0, fit(" › " + shown + "▏", w - 1), curses.A_BOLD)
                 self.scr.refresh()
                 try:
-                    c = self.scr.get_wch()
+                    c = read_key(self.scr, -1)
                 except curses.error:
+                    continue
+                if shortcut_key(c) is not None:
                     continue
                 if c in ("\n", "\r", curses.KEY_ENTER):
                     return text.strip()
@@ -461,8 +493,8 @@ class Deck:
         return next((r for r in self.nav if r["key"] == self.cursor), None)
 
     def key(self, c):
-        # tmux forwards global shortcuts as plain digits and n.
-        shortcut = isinstance(c, str) and c in "123456789n"
+        # tmux forwards global shortcuts with an Escape prefix so prompts can tell them apart.
+        target = shortcut_key(c)
         if self.help_top is not None:
             if c == "\x1b":
                 self.help_top = None
@@ -471,13 +503,15 @@ class Deck:
                 self.help_top += 1
             elif c in (curses.KEY_UP, "k"):
                 self.help_top = max(0, self.help_top - 1)
-            if not shortcut:
+            if target is None:
                 return
             self.help_top = None
         elif c == "?" and not self.searching:
             self.help_top = 0
             return
         if self.searching and c != curses.KEY_MOUSE:
+            if target is not None:
+                return
             if c == "\x1b":
                 self.search = ""
                 self.searching = False
@@ -513,9 +547,11 @@ class Deck:
         i = next((n for n, r in enumerate(self.nav) if r["key"] == self.cursor), 0)
         r = self.current()
         if self.editing is not None and c != curses.KEY_MOUSE:
-            if not shortcut:
+            if target is None:
                 return self.settings_key(c)
             self.editing = None
+        if target is not None:
+            c = target
         if c in (curses.KEY_DOWN, "j") and self.nav:
             self.cursor = self.nav[min(i + 1, len(self.nav) - 1)]["key"]
         elif c in (curses.KEY_UP, "k") and self.nav:
@@ -752,7 +788,7 @@ class Deck:
                 polled = time.time()
             self.draw()
             try:
-                c = self.scr.get_wch()
+                c = read_key(self.scr, 250)
             except curses.error:
                 continue
             except KeyboardInterrupt:

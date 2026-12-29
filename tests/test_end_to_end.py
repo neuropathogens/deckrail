@@ -240,6 +240,60 @@ class EndToEnd(unittest.TestCase):
         d.type("eHome\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7fPlay\n")
         d.wait(lambda: "▸ Play" in d.sidebar(), "a renamed section")
 
+    def test_option_keys_do_not_type_into_prompts(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        d.type("\x1bn")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+
+        def active_window():
+            return d.tmux("s", "list-windows", "-t", "main", "-F", "#{?window_active,#{window_id},}").strip()
+
+        first, second = d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}").split()
+        d.type("\x1b1")
+        d.wait(lambda: active_window() == first, "Option+1 to switch to the first session")
+        d.type("\x1b2")
+        d.wait(lambda: active_window() == second, "Option+2 to switch to the second session")
+
+        # Settings screen: plain 1 and n must stay in settings, Option+1 switches away.
+        self.focus_sidebar()
+        d.type(",")
+        d.wait(lambda: "Settings" in d.sidebar(), "the settings screen")
+        d.type("1n")
+        time.sleep(0.2)
+        self.assertIn("Settings", d.sidebar())
+        d.type("\x1b1")
+        d.wait(lambda: active_window() == first and "Settings" not in d.sidebar(), "Option+1 from settings")
+
+        # Rename prompt: Option keys are ignored, plain digits and n are kept.
+        self.focus_sidebar()
+        d.type("e\x7f\x7f\x7f1n")
+        d.type("\x1b1")
+        d.type("\x1b2")
+        d.type("\x1bn")
+        d.type("2\n")
+        d.wait(lambda: "1n2" in d.sidebar(), "the renamed session")
+
+        # Section prompt: Option keys are ignored, plain digits and n are kept.
+        self.focus_sidebar()
+        d.type("ms1")
+        d.type("\x1b1")
+        d.type("\x1bn")
+        d.type("n\n")
+        d.wait(lambda: "▾ s1n" in d.sidebar(), "the custom section")
+
+        # Folder prompt: Option keys are ignored, bare Escape cancels without creating a session.
+        d.type("f")
+        d.wait(lambda: "Start in which folder?" in d.sidebar(), "the folder prompt")
+        d.type("\x1b1")
+        d.type("\x1bn")
+        time.sleep(0.2)
+        self.assertIn("Start in which folder?", d.sidebar())
+        self.assertIn("› ~/▏", d.sidebar())
+        d.type("\x1b")
+        d.wait(lambda: "Start in which folder?" not in d.sidebar(), "the cancelled folder prompt")
+        self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
