@@ -149,9 +149,9 @@ class WindowsScreen(unittest.TestCase):
     def setUp(self):
         self.screen = wincurses.Screen()
 
-    def key(self, char="\0", key=0, down=True):
+    def key(self, char="\0", key=0, down=True, control=0):
         record = wincurses.InputRecord(type=wincurses.KEY_EVENT)
-        record.event.key = wincurses.KeyEvent(down=down, key=key, char=char)
+        record.event.key = wincurses.KeyEvent(down=down, key=key, char=char, control=control)
         return self.screen.translate(record)
 
     def click(self, buttons, y=3, flags=0):
@@ -196,6 +196,21 @@ class WindowsScreen(unittest.TestCase):
         self.assertEqual(self.screen.get_wch(), wincurses.KEY_DOWN)
         self.assertEqual(self.screen.get_wch(), "a")
         self.screen.console.read.assert_not_called()
+
+    def test_alt_modified_characters_keep_escape_prefix(self):
+        left_alt, right_alt, left_ctrl = 0x0002, 0x0001, 0x0008
+        numlock, capslock = 0x0020, 0x0080
+        # LEFT_ALT_PRESSED with digit and n
+        self.assertEqual(self.key("1", key=0x31, control=left_alt), "\x1b1")
+        self.assertEqual(self.key("n", key=0x4e, control=left_alt), "\x1bn")
+        # RIGHT_ALT_PRESSED with digit
+        self.assertEqual(self.key("1", key=0x31, control=right_alt), "\x1b1")
+        # AltGr (RIGHT_ALT_PRESSED | LEFT_CTRL_PRESSED) must not be prefixed
+        self.assertEqual(self.key("@", key=0x51, control=right_alt | left_ctrl), "@")
+        # Pasted Alt key-up event must not be prefixed
+        self.assertEqual(self.key("○", key=0x12, down=False, control=left_alt), "○")
+        # Lock modifier bits alongside Alt must still preserve the Escape prefix
+        self.assertEqual(self.key("1", key=0x31, control=left_alt | numlock | capslock), "\x1b1")
 
 
 class Doctor(unittest.TestCase):

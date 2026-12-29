@@ -17,6 +17,8 @@ COLORS = 256
 
 ARROWS = {0x25: KEY_LEFT, 0x26: KEY_UP, 0x27: KEY_RIGHT, 0x28: KEY_DOWN}
 ALT = 0x12
+ALT_MASK = 0x0001 | 0x0002    # RIGHT_ALT_PRESSED | LEFT_ALT_PRESSED
+CTRL_MASK = 0x0004 | 0x0008   # RIGHT_CTRL_PRESSED | LEFT_CTRL_PRESSED
 KEY_EVENT, MOUSE_EVENT, SIZE_EVENT = 1, 2, 4
 WHEEL = 4
 INPUT_MODE = 0x08 | 0x10 | 0x80  # size and mouse events, and no text selection by the console
@@ -186,7 +188,10 @@ class Screen:
         char, self.half = self.half + e.char, ""
         if len(char) == 2:
             char = char.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-        return "\n" if char == "\r" else char
+        char = "\n" if char == "\r" else char
+        if e.down and e.key != ALT and (e.control & ALT_MASK) and not (e.control & CTRL_MASK) and len(char) == 1:
+            return "\x1b" + char
+        return char
 
 
 class Console:
