@@ -455,8 +455,12 @@ class Deck:
             self.to_main()
         elif r["section"] == "Background":
             self.open_window(tmux.program(claude.executable(), "attach", r["job"]), job=r["job"])
-        elif not terminals.focus("/dev/" + r["tty"]):
-            self.say("Can't focus that window")
+        else:
+            result = terminals.focus("/dev/" + r["tty"])
+            if result is terminals.FocusResult.TAB_SELECTED:
+                self.say("Selected the tab, but couldn't bring its window forward")
+            elif result is terminals.FocusResult.NOT_FOUND:
+                self.say("Can't focus that window")
 
     def ask(self, prompt, text="", complete=None):
         """One-line input at the bottom. Returns None when cancelled."""

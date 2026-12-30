@@ -32,7 +32,7 @@ The end-to-end test uses a temporary home folder, its own tmux sockets and a sta
 
 ## Adding a terminal
 
-Write a function in `terminals.py` that takes a tty path such as `/dev/ttys003` and returns `True` if it brought that window to the front. Add it to `TERMINALS`. It must return `False`, without launching anything, when that terminal isn't running. Say in the pull request which version you tested.
+Write a function in `terminals.py` that takes a tty path such as `/dev/ttys003` and returns `True` if it brought that window to the front. Add it to `TERMINALS`. It must report failure without launching anything when that terminal isn't running. An adapter can return `FocusResult.TAB_SELECTED` when it selected a tab but could not raise the window. Say in the pull request which version you tested.
 
 ## Pull requests
 

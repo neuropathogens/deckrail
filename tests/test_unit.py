@@ -1089,8 +1089,70 @@ class OptionKeys(unittest.TestCase):
 class Focus(unittest.TestCase):
     def test_first_terminal_that_answers_wins(self):
         with mock.patch.object(terminals, "TERMINALS", [lambda t: False, lambda t: t == "/dev/x"]):
-            self.assertTrue(terminals.focus("/dev/x"))
-            self.assertFalse(terminals.focus("/dev/y"))
+            self.assertIs(terminals.focus("/dev/x"), terminals.FocusResult.WINDOW_FOCUSED)
+            self.assertIs(terminals.focus("/dev/y"), terminals.FocusResult.NOT_FOUND)
+
+
+    def konsole_run(self, *args):
+        from subprocess import CompletedProcess
+
+        replies = {
+            ("list", "--acquired", "--no-legend"): "org.other 4\norg.kde.konsole-123 123",
+            ("tree", "--list", "org.kde.konsole-123"): "/Sessions/1\n/Sessions/2\n/Windows/1\n/Windows/2",
+            ("/Sessions/1", "processId"): "i 401",
+            ("/Sessions/2", "processId"): "i 402",
+            ("/Windows/1", "sessionList"): 'as 1 "1"',
+            ("/Windows/2", "sessionList"): 'as 1 "2"',
+            ("/Windows/2", "setCurrentSession", "i", "2"): "",
+            ("/Windows/2", "currentSession"): "i 2",
+            ("/Sessions/2", "environment"): 'as 2 "KONSOLE_DBUS_WINDOW=/Windows/2" "WINDOWID=12345"',
+            ("xdotool", "windowactivate", "12345"): "",
+            ("xdotool", "getactivewindow"): "12345",
+        }
+        if args[0] == "busctl":
+            self.assertEqual(args[:4], ("busctl", "--user", "--auto-start=no", "--timeout=1s"))
+            if args[4] == "call":
+                self.assertEqual(args[5], "org.kde.konsole-123")
+                key = (args[6], *args[8:])
+            else:
+                key = args[4:]
+        else:
+            key = args
+        return CompletedProcess(args, 0, replies[key], "")
+
+    def test_selects_matching_konsole_tab_and_raises_exact_window(self):
+        with mock.patch.object(terminals.sys, "platform", "linux"), \
+             mock.patch.object(terminals, "run", side_effect=self.konsole_run) as run, \
+             mock.patch.object(terminals, "_process_tty", side_effect={401: "/dev/pts/1", 402: "/dev/pts/2"}.get), \
+             mock.patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11"}, clear=True):
+            self.assertIs(terminals.konsole("/dev/pts/2"), terminals.FocusResult.WINDOW_FOCUSED)
+        self.assertIn(mock.call("xdotool", "windowactivate", "12345"), run.call_args_list)
+
+    def test_konsole_reports_partial_focus_on_wayland(self):
+        with mock.patch.object(terminals.sys, "platform", "linux"), \
+             mock.patch.object(terminals, "run", side_effect=self.konsole_run) as run, \
+             mock.patch.object(terminals, "_process_tty", side_effect={402: "/dev/pts/2"}.get), \
+             mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}, clear=True):
+            self.assertIs(terminals.konsole("/dev/pts/2"), terminals.FocusResult.TAB_SELECTED)
+        self.assertFalse(any(call.args[0] == "xdotool" for call in run.call_args_list))
+
+    def test_konsole_without_tool_or_running_service(self):
+        from subprocess import CompletedProcess
+
+        with mock.patch.object(terminals.sys, "platform", "linux"):
+            for result in (CompletedProcess([], 1, "", "busctl not found"), CompletedProcess([], 0, "org.other", "")):
+                with mock.patch.object(terminals, "run", return_value=result) as run:
+                    self.assertIs(terminals.konsole("/dev/pts/2"), terminals.FocusResult.NOT_FOUND)
+                    run.assert_called_once_with(
+                        "busctl", "--user", "--auto-start=no", "--timeout=1s", "list", "--acquired", "--no-legend"
+                    )
+
+    def test_konsole_does_not_select_an_unmatched_tab(self):
+        with mock.patch.object(terminals.sys, "platform", "linux"), \
+             mock.patch.object(terminals, "run", side_effect=self.konsole_run) as run, \
+             mock.patch.object(terminals, "_process_tty", return_value="/dev/pts/1"):
+            self.assertIs(terminals.konsole("/dev/pts/2"), terminals.FocusResult.NOT_FOUND)
+        self.assertFalse(any("setCurrentSession" in call.args for call in run.call_args_list))
 
 
 if __name__ == "__main__":
