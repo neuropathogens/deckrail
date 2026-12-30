@@ -198,13 +198,13 @@ class Deck:
     def refresh(self):
         found = claude.live_sessions(self.procs)
         fmt = SEP.join(["#{window_id}", "#{window_active}", "#{pane_pid}", "#{pane_dead}",
-                        "#{@kind}", "#{@job}", "#{@star}", "#{@section}", "#{@label}", "#{@mark}"])
+                        "#{@kind}", "#{@job}", "#{@star}", "#{@section}", "#{@mark}", "#{@label}"])
         rows, jobs = [], set()
         for line in tmux.sessions("list-windows", "-t", "main", "-F", fmt).stdout.splitlines():
             p = line.split(SEP, 9)
             if len(p) != 10:
                 continue
-            win, active, pid, dead, kind, job, star, section, label, mark = p
+            win, active, pid, dead, kind, job, star, section, mark, label = p
             s = found.pop(claude.in_pane(int(pid), found), None) if pid.isdigit() else None
             if job:
                 jobs.add(job)

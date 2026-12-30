@@ -344,8 +344,8 @@ class Sessions(unittest.TestCase):
                 self.assertEqual(claude.Processes().tty({"pid": 1}), want)
 
 
-def window(win, pid, active="0", dead="0", kind="claude", job="", star="", section="", label="", mark=""):
-    return sidebar.SEP.join([win, active, str(pid), dead, kind, job, star, section, label, mark])
+def window(win, pid, active="0", dead="0", kind="claude", job="", star="", section="", mark="", label=""):
+    return sidebar.SEP.join([win, active, str(pid), dead, kind, job, star, section, mark, label])
 
 
 class Rows(unittest.TestCase):
@@ -1091,6 +1091,11 @@ class Rows(unittest.TestCase):
         self.assertEqual(attrs["@1"], 8 << 8)
         self.assertEqual(attrs["@2"], (5 << 8) | sidebar.curses.A_BOLD)
         self.assertEqual(attrs["@3"], sidebar.curses.A_REVERSE)
+
+    def test_label_with_separator_keeps_name_and_mark(self):
+        self.refresh([window("@1", 1, mark="🔥", label="a|#|b")], [])
+        self.assertEqual(self.deck.rows[0]["name"], "a|#|b")
+        self.assertEqual(self.deck.rows[0]["mark"], "🔥")
 
 
     def visible(self):
