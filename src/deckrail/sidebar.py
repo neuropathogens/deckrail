@@ -458,7 +458,7 @@ class Deck:
         else:
             result = terminals.focus("/dev/" + r["tty"])
             if result is terminals.FocusResult.TAB_SELECTED:
-                self.say("Selected the tab, but couldn't bring its window forward")
+                self.say("Tab found, switch to it")
             elif result is terminals.FocusResult.NOT_FOUND:
                 self.say("Can't focus that window")
 

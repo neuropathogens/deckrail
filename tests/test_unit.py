@@ -397,6 +397,13 @@ class Rows(unittest.TestCase):
         self.assertFalse(self.deck.searching)
         self.assertEqual(self.deck.search, "")
 
+    def test_partial_focus_tells_the_user_to_switch_to_the_tab(self):
+        row = {"key": "external", "win": None, "section": "Other windows", "tty": "pts/2"}
+        with mock.patch.object(terminals, "focus", return_value=terminals.FocusResult.TAB_SELECTED), \
+             mock.patch.object(self.deck, "say") as say:
+            self.deck.activate(row)
+        say.assert_called_once_with("Tab found, switch to it")
+
     def test_search_escape_restores_all_rows(self):
         self.refresh([window("@1", 1, label="API"), window("@2", 2, label="Web UI")], [])
         self.deck.key("/")
