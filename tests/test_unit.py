@@ -1435,9 +1435,8 @@ class Status(unittest.TestCase):
     def test_reconfigures_non_utf8_stdout(self):
         fake_stdout = mock.Mock(encoding="cp1252")
         with mock.patch.object(sys, "stdout", fake_stdout), \
-             mock.patch.object(tmux, "problem", return_value=None), \
              mock.patch.object(claude, "discover", return_value=([], [])):
-            self.assertEqual(cli.main(["status", "--json"]), 0)
+            self.assertEqual(cli.status(as_json=True), 0)
         fake_stdout.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
 
     def test_status_does_not_import_sidebar_or_curses(self):
