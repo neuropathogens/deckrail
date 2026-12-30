@@ -1086,6 +1086,140 @@ class OptionKeys(unittest.TestCase):
                 new.assert_called_once_with(target)
 
 
+class Status(unittest.TestCase):
+    def run_status(self, windows, sessions, as_json=False, returncode=0, stderr=""):
+        found = {s["pid"]: dict({"tty": "ttys001", "kind": "interactive", "entrypoint": "cli"}, **s) for s in sessions}
+        out = io.StringIO()
+        args = ["status", "--json"] if as_json else ["status"]
+        with contextlib.redirect_stdout(out), \
+             mock.patch.object(tmux, "problem", return_value=None), \
+             mock.patch.object(claude, "live_sessions", return_value=found), \
+             mock.patch.object(tmux, "sessions", return_value=mock.Mock(
+                 stdout="\n".join(windows), stderr=stderr, returncode=returncode)) as tm, \
+             mock.patch.object(tmux, "ui", side_effect=AssertionError("status must not touch ui tmux server")), \
+             mock.patch.object(cli, "Settings", side_effect=AssertionError("status must not construct Settings")), \
+             mock.patch.object(cli, "start", side_effect=AssertionError("status must not start sessions")), \
+             mock.patch.object(sidebar, "notify", side_effect=AssertionError("status must not notify")):
+            code = cli.main(args)
+        self.assertEqual(code, 0)
+        tm.assert_called_once_with("list-windows", "-t", "main", "-F", claude.WINDOW_FORMAT)
+        return out.getvalue()
+
+    def test_empty_and_missing_server(self):
+        self.assertEqual(self.run_status([], [], returncode=1, stderr="no server running"), "")
+        self.assertEqual(json.loads(self.run_status([], [], as_json=True, returncode=1, stderr="no server running")), [])
+
+    def test_text_json_parity_labels_fallbacks_and_exclusions(self):
+        windows = [
+            window("@1", 10, label="Custom API"),
+            window("@2", 20, kind="shell"),
+            window("@3", 30, dead="1", label="Crashed"),
+            window("@4", 40, kind="claude"),           # unmatched new placeholder
+            window("@5", 50, kind="resume"),           # unmatched resume placeholder
+            window("@6", 60, kind="resume"),           # matched resumed session
+            window("@7", 77, job="abcdefgh", label="Attached job"),
+            window("@8", 80),                          # matched session with no name/status
+        ]
+        sessions = [
+            {"pid": 10, "name": "api", "status": "busy"},
+            {"pid": 20, "name": "ignored-shell", "status": "idle"},
+            {"pid": 30, "name": "ignored-dead", "status": "busy"},
+            {"pid": 60, "status": "waiting"},          # missing name -> Resume a session
+            {"pid": 70, "name": "bg-job", "kind": "background", "sessionId": "abcdefgh-1", "status": "idle"},
+            {"pid": 80},                               # missing name & status -> New session / unknown
+            {"pid": 90, "name": "bg-extra", "kind": "background", "sessionId": "12345678-9",
+             "status": "blocked", "startedAt": 1},
+            {"pid": 91, "name": "other-cli", "status": "idle", "startedAt": 2},
+            {"pid": 92, "name": "non-cli", "entrypoint": "ide", "status": "busy", "startedAt": 3},
+            {"pid": 93, "name": "no-tty", "tty": "", "status": "busy", "startedAt": 4},
+            {"pid": 94, "startedAt": 5},              # external missing name & status
+        ]
+        expected = [
+            {"name": "Custom API", "status": "busy"},
+            {"name": "Resume a session", "status": "waiting"},
+            {"name": "Attached job", "status": "idle"},
+            {"name": "New session", "status": "unknown"},
+            {"name": "bg-extra", "status": "blocked"},
+            {"name": "other-cli", "status": "idle"},
+            {"name": "Unnamed session", "status": "unknown"},
+        ]
+        parsed = json.loads(self.run_status(windows, sessions, as_json=True))
+        self.assertEqual(parsed, expected)
+        for item in parsed:
+            self.assertEqual(set(item.keys()), {"name", "status"})
+
+        text_lines = self.run_status(windows, sessions, as_json=False).splitlines()
+        self.assertEqual(len(text_lines), len(expected))
+        for line, item in zip(text_lines, expected):
+            got_status, got_name = line.split(None, 1)
+            self.assertEqual((got_status, got_name), (item["status"], item["name"]))
+
+        # Sidebar still receives shells, dead panes, and unmatched placeholders.
+        with tempfile.TemporaryDirectory() as d:
+            deck = sidebar.Deck(None, Settings(d + "/config.json"))
+            found = {s["pid"]: dict({"tty": "ttys001", "kind": "interactive", "entrypoint": "cli"}, **s) for s in sessions}
+            with mock.patch.object(claude, "live_sessions", return_value=found), \
+                 mock.patch.object(tmux, "sessions", return_value=mock.Mock(stdout="\n".join(windows))):
+                deck.refresh()
+            by_key = {r["key"]: r for r in deck.rows}
+            self.assertEqual(by_key["@2"]["section"], "Shells")
+            self.assertEqual(by_key["@3"]["status"], "exited")
+            self.assertEqual(by_key["@4"]["name"], "New session")
+            self.assertEqual(by_key["@5"]["name"], "Resume a session")
+
+    def test_windows_descendant_matching(self):
+        parent = {200: 100, 300: 200}
+        with mock.patch.object(claude, "WINDOWS", True), \
+             mock.patch.object(windows, "parents", return_value=parent):
+            parsed = json.loads(self.run_status(
+                [window("@1", 100, label="Win child")],
+                [{"pid": 300, "name": "claude-win", "status": "busy"}],
+                as_json=True))
+        self.assertEqual(parsed, [{"name": "Win child", "status": "busy"}])
+
+    def test_unicode_and_control_character_handling(self):
+        raw_name = "日本語\x1b[31m\n🚀\x07"
+        raw_status = "bu\rsy\x00"
+        windows = [window("@1", 1)]
+        sessions = [{"pid": 1, "name": raw_name, "status": raw_status}]
+        parsed = json.loads(self.run_status(windows, sessions, as_json=True))
+        self.assertEqual(parsed, [{"name": raw_name, "status": raw_status}])
+
+        text = self.run_status(windows, sessions, as_json=False)
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn("\x1b", lines[0])
+        self.assertNotIn("\x07", lines[0])
+        self.assertNotIn("\x00", lines[0])
+        self.assertIn("日本語", lines[0])
+        self.assertIn("🚀", lines[0])
+        self.assertTrue(lines[0].startswith("busy"))
+
+    def test_reconfigures_non_utf8_stdout(self):
+        fake_stdout = mock.Mock(encoding="cp1252")
+        with mock.patch.object(sys, "stdout", fake_stdout), \
+             mock.patch.object(tmux, "problem", return_value=None), \
+             mock.patch.object(claude, "discover", return_value=([], [])):
+            self.assertEqual(cli.main(["status", "--json"]), 0)
+        fake_stdout.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
+
+    def test_status_does_not_import_sidebar_or_curses(self):
+        env = dict(os.environ, PYTHONPATH=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+        code = (
+            "import json, sys\n"
+            "from unittest import mock\n"
+            "from deckrail import claude, cli, tmux\n"
+            "with mock.patch.object(tmux, 'problem', return_value=None), "
+            "mock.patch.object(claude, 'discover', return_value=([], [])):\n"
+            "    assert cli.main(['status', '--json']) == 0\n"
+            "assert 'deckrail.sidebar' not in sys.modules\n"
+            "assert 'curses' not in sys.modules\n"
+            "assert 'deckrail.wincurses' not in sys.modules\n"
+        )
+        result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class Focus(unittest.TestCase):
     def test_first_terminal_that_answers_wins(self):
         with mock.patch.object(terminals, "TERMINALS", [lambda t: False, lambda t: t == "/dev/x"]):

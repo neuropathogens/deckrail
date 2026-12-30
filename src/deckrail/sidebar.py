@@ -16,7 +16,7 @@ if tmux.WINDOWS:
 else:
     import curses
 
-SEP = "|#|"
+SEP = claude.SEP
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SHORTCUTS = "123456789n"
 ESCAPE_TIMEOUT = 25
@@ -185,40 +185,31 @@ class Deck:
 
     # ---- data -------------------------------------------------------------
     def refresh(self):
-        found = claude.live_sessions(self.procs)
-        fmt = SEP.join(["#{window_id}", "#{window_active}", "#{pane_pid}", "#{pane_dead}",
-                        "#{@kind}", "#{@job}", "#{@star}", "#{@section}", "#{@label}"])
-        rows, jobs = [], set()
-        for line in tmux.sessions("list-windows", "-t", "main", "-F", fmt).stdout.splitlines():
-            p = line.split(SEP, 8)
-            if len(p) != 9:
-                continue
-            win, active, pid, dead, kind, job, star, section, label = p
-            s = found.pop(claude.in_pane(int(pid), found), None) if pid.isdigit() else None
-            if job:
-                jobs.add(job)
-                s = next((x for x in found.values() if x.get("sessionId", "").startswith(job)), None)
-            default = {"shell": "shell", "resume": "Resume a session"}.get(kind, "New session")
+        attached, extra = claude.discover(self.procs)
+        rows = []
+        for w in attached:
+            s = w["session"]
             row = dict(
-                key=win, win=win, kind=kind, star=star == "1", custom=section,
-                section=STARRED if star == "1" else section or ("Shells" if kind == "shell" else "Sessions"),
-                name=label or (s or {}).get("name") or default,
-                status="exited" if dead == "1" else (s or {}).get("status", ""), active=active == "1",
+                key=w["win"], win=w["win"], kind=w["kind"], star=w["star"], custom=w["custom"],
+                section=STARRED if w["star"] else w["custom"] or ("Shells" if w["kind"] == "shell" else "Sessions"),
+                name=w["name"],
+                status="exited" if w["dead"] else (s or {}).get("status", ""), active=w["active"],
                 cwd=(s or {}).get("cwd"))
             if self.settings["branch"] and s:
                 row["branch"] = self.git_branch(s.get("cwd"))
             rows.append(row)
-        for s in sorted(found.values(), key=lambda s: s.get("startedAt", 0)):
-            job = s.get("sessionId", "")[:8]
-            row = dict(key="p%d" % s["pid"], win=None, name=s.get("name") or "Unnamed session",
-                       status=s.get("status", ""), active=False, cwd=s.get("cwd"))
+        for e in extra:
+            s = e["session"]
+            row = dict(key="p%d" % s["pid"], win=None, name=e["name"],
+                       status=s.get("status", ""), active=False, cwd=s.get("cwd"),
+                       section=e["section"])
             if self.settings["branch"]:
                 row["branch"] = self.git_branch(s.get("cwd"))
-            if s.get("kind") == "interactive":
-                if s.get("entrypoint") == "cli" and s["tty"]:
-                    rows.append(dict(row, section="Other windows", tty=s["tty"]))
-            elif job not in jobs:
-                rows.append(dict(row, section="Background", job=job))
+            if "tty" in e:
+                row["tty"] = e["tty"]
+            else:
+                row["job"] = e["job"]
+            rows.append(row)
         self.sections = ordered(list(dict.fromkeys(r["section"] for r in rows)), self.settings["sections"])
         rows.sort(key=lambda r: self.sections.index(r["section"]))
 
