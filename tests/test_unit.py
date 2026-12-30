@@ -1029,7 +1029,7 @@ class Rows(unittest.TestCase):
     def test_mark_color_pairs_respect_color_pairs_limit(self):
         # 256-color terminal with enough COLOR_PAIRS initializes pairs 8..15.
         self.deck.scr = mock.Mock()
-        with mock.patch.object(sidebar.curses, "COLORS", 256), \
+        with mock.patch.object(sidebar.curses, "COLORS", 256, create=True), \
              mock.patch.object(sidebar.curses, "COLOR_PAIRS", 256, create=True), \
              mock.patch.object(sidebar.curses, "init_pair") as init_pair:
             self.deck.paint()
@@ -1040,7 +1040,7 @@ class Rows(unittest.TestCase):
         self.assertEqual(self.deck.mark_display("red"), ("●", 8))
 
         # 8-color terminal with enough COLOR_PAIRS uses ANSI fallback foregrounds and -1 background.
-        with mock.patch.object(sidebar.curses, "COLORS", 8), \
+        with mock.patch.object(sidebar.curses, "COLORS", 8, create=True), \
              mock.patch.object(sidebar.curses, "COLOR_PAIRS", 64, create=True), \
              mock.patch.object(sidebar.curses, "init_pair") as init_pair:
             self.deck.paint()
@@ -1050,7 +1050,7 @@ class Rows(unittest.TestCase):
         # Insufficient COLOR_PAIRS skips out-of-range pairs and falls back safely.
         for limit in (8, 12):
             with self.subTest(limit=limit), \
-                 mock.patch.object(sidebar.curses, "COLORS", 256), \
+                 mock.patch.object(sidebar.curses, "COLORS", 256, create=True), \
                  mock.patch.object(sidebar.curses, "COLOR_PAIRS", limit, create=True), \
                  mock.patch.object(sidebar.curses, "init_pair") as init_pair:
                 self.deck.paint()
@@ -1060,8 +1060,9 @@ class Rows(unittest.TestCase):
                 self.assertEqual(glyph, "●")
                 if pair is not None:
                     self.assertLess(pair, limit)
-        with mock.patch.object(sidebar.curses, "COLORS", 256), \
-             mock.patch.object(sidebar.curses, "COLOR_PAIRS", 8, create=True):
+        with mock.patch.object(sidebar.curses, "COLORS", 256, create=True), \
+             mock.patch.object(sidebar.curses, "COLOR_PAIRS", 8, create=True), \
+             mock.patch.object(sidebar.curses, "init_pair"):
             self.deck.paint()
             self.assertEqual(self.deck.mark_display("red"), ("●", None))
 
@@ -1075,8 +1076,9 @@ class Rows(unittest.TestCase):
         self.deck.cursor = "@3"
         self.deck.scr = mock.Mock()
         self.deck.scr.getmaxyx.return_value = (24, 30)
-        with mock.patch.object(sidebar.curses, "COLORS", 256), \
+        with mock.patch.object(sidebar.curses, "COLORS", 256, create=True), \
              mock.patch.object(sidebar.curses, "COLOR_PAIRS", 256, create=True), \
+             mock.patch.object(sidebar.curses, "init_pair"), \
              mock.patch.object(sidebar.curses, "color_pair", side_effect=lambda n: n << 8):
             self.deck.paint()
             self.deck.draw()
