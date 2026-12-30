@@ -15,7 +15,7 @@ from deckrail.tmux import WINDOWS, program, run
 
 SEP = "|#|"
 WINDOW_FORMAT = SEP.join(["#{window_id}", "#{window_active}", "#{pane_pid}", "#{pane_dead}",
-                          "#{@kind}", "#{@job}", "#{@star}", "#{@section}", "#{@label}"])
+                          "#{@kind}", "#{@job}", "#{@star}", "#{@section}", "#{@mark}", "#{@label}"])
 
 WORKING = {"busy"}
 NEEDS_YOU = {"waiting", "blocked"}
@@ -97,10 +97,10 @@ def discover(processes):
     found = live_sessions(processes)
     attached, jobs = [], set()
     for line in tmux.sessions("list-windows", "-t", "main", "-F", WINDOW_FORMAT).stdout.splitlines():
-        p = line.split(SEP, 8)
-        if len(p) != 9:
+        p = line.split(SEP, 9)
+        if len(p) != 10:
             continue
-        win, active, pid, dead, kind, job, star, section, label = p
+        win, active, pid, dead, kind, job, star, section, mark, label = p
         s = found.pop(in_pane(int(pid), found), None) if pid.isdigit() else None
         if job:
             jobs.add(job)
@@ -108,7 +108,7 @@ def discover(processes):
         default = {"shell": "shell", "resume": "Resume a session"}.get(kind, "New session")
         attached.append(dict(
             win=win, active=active == "1", dead=dead == "1", kind=kind,
-            job=job, star=star == "1", custom=section,
+            job=job, star=star == "1", custom=section, mark=mark,
             name=label or (s or {}).get("name") or default, session=s))
     extra = []
     for s in sorted(found.values(), key=lambda s: s.get("startedAt", 0)):

@@ -344,8 +344,8 @@ class Sessions(unittest.TestCase):
                 self.assertEqual(claude.Processes().tty({"pid": 1}), want)
 
 
-def window(win, pid, active="0", dead="0", kind="claude", job="", star="", section="", label=""):
-    return sidebar.SEP.join([win, active, str(pid), dead, kind, job, star, section, label])
+def window(win, pid, active="0", dead="0", kind="claude", job="", star="", section="", mark="", label=""):
+    return sidebar.SEP.join([win, active, str(pid), dead, kind, job, star, section, mark, label])
 
 
 class Rows(unittest.TestCase):
@@ -432,6 +432,7 @@ class Rows(unittest.TestCase):
         lines = self.help_lines()
         self.assertIn("Esc closes help", lines[0])
         self.assertIn("u mark unread", "\n".join(lines))
+        self.assertIn("c mark", "\n".join(lines))
         self.assertIn("d same", "\n".join(lines))
         self.assertIn("Alt+1-9 switch session" if tmux.WINDOWS else "⌥1-9 switch session", lines)
         self.assertIn("J/K move down/up", lines)
@@ -859,6 +860,242 @@ class Rows(unittest.TestCase):
             self.deck.key("d")
             new.assert_not_called()
         self.assertEqual(self.deck.msg, "Choose a session first")
+
+    def test_c_sets_emoji_and_color_and_clears_mark(self):
+        self.refresh([window("@1", 1, active="1", label="api")], [])
+        self.deck.cursor = "@1"
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (24, 30)
+        with mock.patch.object(self.deck, "draw"), mock.patch.object(self.deck, "put"):
+            # Emoji mark, ignoring forwarded Option shortcuts while keeping plain input.
+            self.deck.scr.get_wch.side_effect = ["\x1b", "1", "🔥", "\x1b", "n", "\n"]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("c")
+            tm.assert_called_once_with("set", tmux.SCOPE, "-t", "@1", "@mark", "🔥")
+
+            # Named color is normalized to lowercase.
+            self.deck.scr.get_wch.side_effect = [*"Red", "\n"]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("c")
+            tm.assert_called_once_with("set", tmux.SCOPE, "-t", "@1", "@mark", "red")
+
+            # Blank clears the mark.
+            self.deck.scr.get_wch.side_effect = [" ", " ", "\n"]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("c")
+            tm.assert_called_once_with("set", tmux.SCOPE + "u", "-t", "@1", "@mark")
+
+            # Escape cancels without changing the mark.
+            self.deck.scr.get_wch.side_effect = ["x", "\x1b", sidebar.curses.error("no input")]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("c")
+            tm.assert_not_called()
+
+            # Separator string is sanitized before storing.
+            self.deck.scr.get_wch.side_effect = [*"a|#|b", "\n"]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("c")
+            tm.assert_called_once_with("set", tmux.SCOPE, "-t", "@1", "@mark", "a b")
+
+            # Ordinary digits and 'n' still work inside the mark prompt.
+            self.deck.scr.get_wch.side_effect = ["1", "n", "\n"]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("c")
+            tm.assert_called_once_with("set", tmux.SCOPE, "-t", "@1", "@mark", "1n")
+
+    def test_c_guards_header_and_external_sessions(self):
+        sessions = [
+            {"pid": 1},
+            {"pid": 2, "kind": "background", "sessionId": "bg-1"},
+            {"pid": 3, "kind": "interactive", "entrypoint": "cli", "tty": "ttys002"},
+        ]
+        self.refresh([window("@1", 1, active="1")], sessions)
+
+        self.deck.cursor = "section:Sessions"
+        with mock.patch.object(tmux, "sessions") as tm:
+            self.deck.key("c")
+        tm.assert_not_called()
+        self.assertEqual(self.deck.msg, "Choose a session first")
+
+        for key in ("p2", "p3"):
+            with self.subTest(key=key):
+                self.deck.cursor = key
+                with mock.patch.object(tmux, "sessions") as tm:
+                    self.deck.key("c")
+                tm.assert_not_called()
+                self.assertEqual(self.deck.msg, "Only sessions opened here")
+
+    def test_mark_persists_after_reopening_sidebar(self):
+        marks = {}
+
+        def fake_sessions(*args):
+            if args[:2] == ("list-windows", "-t"):
+                lines = [
+                    window("@1", 1, active="1", label="api", mark=marks.get("@1", "")),
+                    window("@2", 2, label="web", mark=marks.get("@2", "")),
+                ]
+                return mock.Mock(stdout="\n".join(lines), returncode=0)
+            if args[0] == "set" and args[1] == tmux.SCOPE and args[4] == "@mark":
+                marks[args[3]] = args[5]
+            elif args[0] == "set" and args[1] == tmux.SCOPE + "u" and args[4] == "@mark":
+                marks.pop(args[3], None)
+            return mock.Mock(stdout="", returncode=0)
+
+        with mock.patch.object(claude, "live_sessions", return_value={}), \
+             mock.patch.object(tmux, "sessions", side_effect=fake_sessions):
+            self.deck.refresh()
+            self.deck.scr = mock.Mock()
+            self.deck.scr.getmaxyx.return_value = (24, 30)
+            with mock.patch.object(self.deck, "draw"), mock.patch.object(self.deck, "put"):
+                self.deck.cursor = "@1"
+                self.deck.scr.get_wch.side_effect = ["🔥", "\n"]
+                self.deck.key("c")
+                self.deck.cursor = "@2"
+                self.deck.scr.get_wch.side_effect = [*"blue", "\n"]
+                self.deck.key("c")
+
+            # Reopen sidebar with a fresh Deck instance.
+            reopened = sidebar.Deck(None, Settings(self.path))
+            reopened.refresh()
+            by_key = {r["key"]: r for r in reopened.rows}
+            self.assertEqual(by_key["@1"]["mark"], "🔥")
+            self.assertEqual(by_key["@2"]["mark"], "blue")
+
+    def test_mark_alignment_at_width_30_with_emoji_color_and_no_mark(self):
+        # Without any marks, full 23-column name room stays at x=3.
+        self.refresh([window("@1", 1, label="api"), window("@2", 2, label="web")], [])
+        unmarked = self.session_lines(width=30)
+        self.assertEqual(unmarked["@1"][3], "api".ljust(23))
+        self.assertEqual(unmarked["@1"][26], " 1 ")
+
+        # With marks, every row reserves a 3-cell mark column at x=3 and aligns names at x=6.
+        self.refresh([
+            window("@1", 1, label="api", mark="🔥"),
+            window("@2", 2, label="web", mark="red"),
+            window("@3", 3, label="ops", mark=""),
+        ], [])
+        rows = self.session_lines(width=30)
+        self.assertEqual(rows["@1"][3], "🔥 ")
+        self.assertEqual(rows["@2"][3], "●  ")
+        self.assertEqual(rows["@3"][3], "   ")
+        for key, label, num in (("@1", "api", " 1 "), ("@2", "web", " 2 "), ("@3", "ops", " 3 ")):
+            with self.subTest(key=key):
+                self.assertEqual(sidebar.width(rows[key][3]), 3)
+                self.assertEqual(rows[key][6], label.ljust(20))
+                self.assertEqual(sidebar.width(rows[key][6]), 20)
+                self.assertEqual(rows[key][26], num)
+
+    def test_overwide_and_variation_selector_marks_keep_alignment(self):
+        self.refresh([
+            window("@1", 1, label="multi", mark="🔥🚀"),
+            window("@2", 2, label="keycap", mark="1️⃣"),
+            window("@3", 3, label="heart", mark="\u2764\ufe0f"),
+        ], [])
+        rows = self.session_lines(width=30)
+        self.assertEqual(rows["@1"][3], "…  ")
+        self.assertEqual(rows["@2"][3], "1… ")
+        self.assertEqual(rows["@3"][3], "\u2764\ufe0f ")
+        for key in ("@1", "@2", "@3"):
+            with self.subTest(key=key):
+                self.assertEqual(sidebar.width(rows[key][3]), 3)
+                self.assertEqual(sidebar.width(rows[key][6]), 20)
+                self.assertIn(key[1], rows[key][26])
+
+    def test_mark_with_waiting_timer_at_width_30(self):
+        windows = [
+            window("@1", 1, label="長いproject name", mark="🚀"),
+            window("@2", 2, label="plain"),
+        ]
+        sessions = [{"pid": 1, "status": "waiting"}]
+        with mock.patch.object(sidebar.time, "monotonic") as clock:
+            clock.return_value = 100
+            self.refresh(windows, sessions)
+            clock.return_value = 400
+            rows = self.session_lines(width=30)
+        self.assertEqual(rows["@1"][0], " ! ")
+        self.assertEqual(rows["@1"][3], "🚀 ")
+        self.assertEqual(sidebar.width(rows["@1"][6]), 20)
+        self.assertTrue(rows["@1"][6].startswith("長いproject"))
+        self.assertTrue(rows["@1"][6].endswith(" 5m"))
+        self.assertEqual(rows["@1"][26], " 1 ")
+        self.assertEqual(rows["@2"][3], "   ")
+        self.assertEqual(rows["@2"][6], "plain".ljust(20))
+
+    def test_mark_gutter_hidden_on_undersized_sidebar(self):
+        self.refresh([window("@1", 1, label="alpha", mark="🔥")], [])
+        rows = self.session_lines(width=11)
+        self.assertTrue(rows["@1"][3].startswith("alp"))
+
+    def test_mark_color_pairs_respect_color_pairs_limit(self):
+        # 256-color terminal with enough COLOR_PAIRS initializes pairs 8..15.
+        self.deck.scr = mock.Mock()
+        with mock.patch.object(sidebar.curses, "COLORS", 256, create=True), \
+             mock.patch.object(sidebar.curses, "COLOR_PAIRS", 256, create=True), \
+             mock.patch.object(sidebar.curses, "init_pair") as init_pair:
+            self.deck.paint()
+        calls = {c.args[0]: c.args[1:] for c in init_pair.call_args_list}
+        for pair_id in range(8, 8 + len(sidebar.MARK_COLORS)):
+            self.assertIn(pair_id, calls)
+        self.assertEqual(calls[8][0], sidebar.MARK_COLORS["red"][0])
+        self.assertEqual(self.deck.mark_display("red"), ("●", 8))
+
+        # 8-color terminal with enough COLOR_PAIRS uses ANSI fallback foregrounds and -1 background.
+        with mock.patch.object(sidebar.curses, "COLORS", 8, create=True), \
+             mock.patch.object(sidebar.curses, "COLOR_PAIRS", 64, create=True), \
+             mock.patch.object(sidebar.curses, "init_pair") as init_pair:
+            self.deck.paint()
+        calls = {c.args[0]: c.args[1:] for c in init_pair.call_args_list}
+        self.assertEqual(calls[8], (sidebar.MARK_COLORS["red"][1], -1))
+
+        # Insufficient COLOR_PAIRS skips out-of-range pairs and falls back safely.
+        for limit in (8, 12):
+            with self.subTest(limit=limit), \
+                 mock.patch.object(sidebar.curses, "COLORS", 256, create=True), \
+                 mock.patch.object(sidebar.curses, "COLOR_PAIRS", limit, create=True), \
+                 mock.patch.object(sidebar.curses, "init_pair") as init_pair:
+                self.deck.paint()
+                for c in init_pair.call_args_list:
+                    self.assertLess(c.args[0], limit)
+                glyph, pair = self.deck.mark_display("red")
+                self.assertEqual(glyph, "●")
+                if pair is not None:
+                    self.assertLess(pair, limit)
+        with mock.patch.object(sidebar.curses, "COLORS", 256, create=True), \
+             mock.patch.object(sidebar.curses, "COLOR_PAIRS", 8, create=True), \
+             mock.patch.object(sidebar.curses, "init_pair"):
+            self.deck.paint()
+            self.assertEqual(self.deck.mark_display("red"), ("●", None))
+
+    def test_mark_swatch_uses_color_pair_only_when_not_highlighted(self):
+        self.refresh([
+            window("@1", 1, active="0", label="idle", mark="red"),
+            window("@2", 2, active="1", label="curr", mark="red"),
+            window("@3", 3, active="0", label="sel", mark="red"),
+        ], [])
+        self.deck.focused = True
+        self.deck.cursor = "@3"
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (24, 30)
+        with mock.patch.object(sidebar.curses, "COLORS", 256, create=True), \
+             mock.patch.object(sidebar.curses, "COLOR_PAIRS", 256, create=True), \
+             mock.patch.object(sidebar.curses, "init_pair"), \
+             mock.patch.object(sidebar.curses, "color_pair", side_effect=lambda n: n << 8):
+            self.deck.paint()
+            self.deck.draw()
+        attrs = {}
+        for call in self.deck.scr.addstr.call_args_list:
+            y, x, text, attr = call.args
+            row = self.deck.hit.get(y)
+            if isinstance(row, dict) and x == 3:
+                attrs[row["key"]] = attr
+        self.assertEqual(attrs["@1"], 8 << 8)
+        self.assertEqual(attrs["@2"], (5 << 8) | sidebar.curses.A_BOLD)
+        self.assertEqual(attrs["@3"], sidebar.curses.A_REVERSE)
+
+    def test_label_with_separator_keeps_name_and_mark(self):
+        self.refresh([window("@1", 1, mark="🔥", label="a|#|b")], [])
+        self.assertEqual(self.deck.rows[0]["name"], "a|#|b")
+        self.assertEqual(self.deck.rows[0]["mark"], "🔥")
 
 
     def visible(self):

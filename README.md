@@ -80,6 +80,7 @@ In the sidebar:
 | `s` | open a shell |
 | `e` / `x` | rename / close |
 | `u` | mark the selected session unread |
+| `c` | set or clear a session's color or emoji mark |
 | `*` | star, which moves it to the top |
 | `m` | move to a section you name |
 | `J` `K` | move the session or section down / up |

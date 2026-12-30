@@ -20,6 +20,16 @@ SEP = claude.SEP
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SHORTCUTS = "123456789n"
 ESCAPE_TIMEOUT = 25
+MARK_COLORS = {
+    "red": (196, 1),
+    "orange": (208, 3),
+    "yellow": (220, 3),
+    "green": (77, 2),
+    "cyan": (44, 6),
+    "blue": (39, 4),
+    "purple": (141, 5),
+    "pink": (212, 5),
+}
 STARRED = "Starred"
 BUILT_IN = ["Sessions", "Shells", "Background", "Other windows"]
 HINTS = ["\u23251-9 switch  \u2325n new", "\u2325s sidebar", "\u2191\u2193 \u23ce open  e rename  / find", "n new  f folder  r resume",
@@ -31,7 +41,7 @@ HELP = [
     ("Sidebar", [
         "↑/k ↓/j  select", "Enter    open/toggle", "Space toggle section",
         "1-9 switch session", "n new  d same  f pick", "r resume   s shell",
-        "e rename   x close", "* star  u mark unread", "m move to section",
+        "e rename   x close", "* star  u mark unread", "m section  c mark",
         "J/K move down/up", "Esc/Tab/→ to session", ", settings   / search",
         "q quit (keep sessions)",
     ]),
@@ -182,6 +192,7 @@ class Deck:
         self.searching = False
         self.layout = ""        # the window's width and number of panes
         self.reveal = False     # scroll to the cursor on the next draw
+        self.mark_pairs = {}    # color name -> curses color pair id
 
     # ---- data -------------------------------------------------------------
     def refresh(self):
@@ -192,7 +203,7 @@ class Deck:
             row = dict(
                 key=w["win"], win=w["win"], kind=w["kind"], star=w["star"], custom=w["custom"],
                 section=STARRED if w["star"] else w["custom"] or ("Shells" if w["kind"] == "shell" else "Sessions"),
-                name=w["name"],
+                name=w["name"], mark=w["mark"],
                 status="exited" if w["dead"] else (s or {}).get("status", ""), active=w["active"],
                 cwd=(s or {}).get("cwd"))
             if self.settings["branch"] and s:
@@ -200,7 +211,7 @@ class Deck:
             rows.append(row)
         for e in extra:
             s = e["session"]
-            row = dict(key="p%d" % s["pid"], win=None, name=e["name"],
+            row = dict(key="p%d" % s["pid"], win=None, name=e["name"], mark="",
                        status=s.get("status", ""), active=False, cwd=s.get("cwd"),
                        section=e["section"])
             if self.settings["branch"]:
@@ -306,6 +317,24 @@ class Deck:
 
     def star(self, r):
         self.option(r, "@star", "" if r["star"] else "1")
+
+    def mark_display(self, mark):
+        """Return (glyph, color_pair_id) for a session mark."""
+        if not mark:
+            return "", None
+        name = mark.lower()
+        if name in MARK_COLORS:
+            return "●", self.mark_pairs.get(name)
+        return mark, None
+
+    def set_mark(self, r):
+        value = self.ask("Mark (blank = none)", r["mark"])
+        if value is None:
+            return
+        value = value.replace(SEP, " ").strip()
+        if value.lower() in MARK_COLORS:
+            value = value.lower()
+        self.option(r, "@mark", value)
 
     def move_to_section(self, r):
         name = self.ask("Section (blank = none)", r["custom"])
@@ -564,12 +593,17 @@ class Deck:
             self.toggle(r["header"])
         elif r and "header" in r and c == "e":
             self.rename_section(r["header"])
-        elif r and "header" in r and isinstance(c, str) and c in "x*md":
+        elif r and "header" in r and isinstance(c, str) and c in "x*mdc":
             self.say("Choose a session first")
-        elif c in ("*", "m") and r:
+        elif c in ("*", "m", "c") and r:
             if not r["win"]:
                 return self.say("Only sessions opened here")
-            self.star(r) if c == "*" else self.move_to_section(r)
+            if c == "*":
+                self.star(r)
+            elif c == "m":
+                self.move_to_section(r)
+            else:
+                self.set_mark(r)
         elif c in ("\n", "\r", curses.KEY_ENTER) and r:
             self.activate(r)
         elif isinstance(c, str) and c in "123456789" and int(c) <= len(self.rows):
@@ -702,6 +736,7 @@ class Deck:
         if new not in lines:
             lines += [(None, ""), new]
         help_rows = HINTS if h > 24 and self.settings["hints"] else []
+        has_marks = w - 7 > 5 and any(r.get("mark") for r in self.rows)
         room = max(1, h - 2 - len(help_rows) - 1)
         limit = max(0, len(lines) - room)
         self.top = min(self.top, limit)
@@ -736,14 +771,22 @@ class Deck:
                 attr = sa = curses.A_REVERSE
             num = str(val + 1) if val < 9 else " "
             self.put(y, 0, " " + sym + " ", sa)
+            name_x = 3
             name_room = w - 7
+            if has_marks:
+                glyph, pair = self.mark_display(item.get("mark", ""))
+                mark_attr = (self.c(pair) if pair is not None and not item["active"] and attr != curses.A_REVERSE
+                             else attr)
+                self.put(y, 3, fit(glyph, 2) + " ", mark_attr)
+                name_x = 6
+                name_room -= 3
             since = self.waiting_since.get(item["key"])
             elapsed = short_duration(time.monotonic() - since) if since is not None else ""
             if elapsed and name_room > len(elapsed) + 2:
                 name = fit(item["name"], name_room - len(elapsed) - 1) + " " + elapsed
             else:
                 name = fit(item["name"], name_room)
-            self.put(y, 3, name, attr)
+            self.put(y, name_x, name, attr)
             self.put(y, w - 4, " " + num + " ", attr if item["active"] or attr == curses.A_REVERSE else self.c(1))
         base = h - len(help_rows)
         if time.time() < self.msg_until:
@@ -762,6 +805,17 @@ class Deck:
             if name:
                 curses.init_pair(n, t[name], back)
         curses.init_pair(5, t["selected_text"], t["selected_background"])
+        pair_limit = getattr(curses, "COLOR_PAIRS", 0)
+        self.mark_pairs = {}
+        for pair_id, (name, (fg256, fg8)) in enumerate(MARK_COLORS.items(), 8):
+            if pair_id >= pair_limit:
+                break
+            fg = fg8 if curses.COLORS < 256 else fg256
+            try:
+                curses.init_pair(pair_id, fg, back)
+            except curses.error:
+                break
+            self.mark_pairs[name] = pair_id
         self.scr.bkgd(" ", self.c(6) if back != -1 else 0)
 
     def loop(self):

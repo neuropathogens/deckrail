@@ -320,6 +320,30 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: "Start in which folder?" not in d.sidebar(), "the cancelled folder prompt")
         self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 2)
 
+    def test_session_marks(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        d.type("\x1bn")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+
+        self.focus_sidebar()
+        d.type("cred\n")
+        d.wait(lambda: "●" in d.sidebar(), "a color mark")
+        # Reload and reopen the sidebar: the mark must survive.
+        d.type("q")
+        self.assertEqual(d.exit_code(), 0)
+        self.assertEqual(d.cli("reload").returncode, 0)
+        d.open()
+        d.wait(lambda: "●" in d.sidebar() and d.sidebar().count("api") == 2, "the mark after reload")
+        lines = [line for line in d.sidebar().splitlines() if "api" in line]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0].index("api"), lines[1].index("api"))
+
+        # Clear the mark.
+        self.focus_sidebar()
+        d.type("c\x7f\x7f\x7f\n")
+        d.wait(lambda: "●" not in d.sidebar(), "the cleared mark")
+
 
 if __name__ == "__main__":
     unittest.main()
