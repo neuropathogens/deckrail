@@ -5,6 +5,7 @@ To support another terminal, write a function that takes a tty path such as
 TERMINALS. It must return False, without launching anything, when its terminal
 isn't running.
 """
+import json
 import os
 import re
 import shlex
@@ -127,7 +128,30 @@ def konsole(tty):
     return FocusResult.NOT_FOUND
 
 
-TERMINALS = [apple_terminal, konsole]
+def kitty(tty):
+    # A tmux client may have no controlling kitty terminal. Use its explicit socket.
+    socket = os.environ.get("KITTY_LISTEN_ON")
+    if not socket or not tty:
+        return FocusResult.NOT_FOUND
+    command = ("kitty", "@", "--to", socket)
+    reply = run(*command, "ls")
+    if reply.returncode:
+        return FocusResult.NOT_FOUND
+    try:
+        for window in json.loads(reply.stdout):
+            for tab in window["tabs"]:
+                for pane in tab["windows"]:
+                    if _process_tty(pane["pid"]) == tty:
+                        result = run(*command, "focus-window", "--match", "id:%d" % pane["id"])
+                        if result.returncode == 0:
+                            return FocusResult.WINDOW_FOCUSED
+                        return FocusResult.NOT_FOUND
+    except (ValueError, TypeError, KeyError):
+        pass
+    return FocusResult.NOT_FOUND
+
+
+TERMINALS = [apple_terminal, konsole, kitty]
 
 
 def focus(tty):

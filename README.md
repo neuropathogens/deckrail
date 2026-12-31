@@ -146,3 +146,12 @@ switch to the window.
 ## License
 
 MIT. This is an independent project, not made or endorsed by Anthropic.
+
+### Focusing kitty sessions on Linux
+
+For **Other windows**, start kitty with a private socket (for example,
+`kitty --listen-on unix:"$XDG_RUNTIME_DIR/kitty-{kitty_pid}"`) and set
+`allow_remote_control socket-only` in kitty.conf. Run deckrail with the
+corresponding `KITTY_LISTEN_ON` environment variable. Keep this socket
+private because it grants control of the terminal. Without it, deckrail
+skips kitty. Matching uses the shell process's tty under /proc.
