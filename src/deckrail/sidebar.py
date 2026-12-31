@@ -7,7 +7,7 @@ import threading
 import time
 import unicodedata
 
-from deckrail import claude, terminals, tmux
+from deckrail import claude, restore, terminals, tmux
 from deckrail.claude import NEEDS_YOU, WORKING
 from deckrail.settings import PERMISSIONS, WIDTHS, Settings
 
@@ -200,6 +200,8 @@ class Deck:
         fmt = SEP.join(["#{window_id}", "#{window_active}", "#{pane_pid}", "#{pane_dead}",
                         "#{@kind}", "#{@job}", "#{@star}", "#{@section}", "#{@mark}", "#{@label}"])
         rows, jobs = [], set()
+        previous = getattr(self, "remembered", {})
+        snapshot = {}
         for line in tmux.sessions("list-windows", "-t", "main", "-F", fmt).stdout.splitlines():
             p = line.split(SEP, 9)
             if len(p) != 10:
@@ -216,9 +218,16 @@ class Deck:
                 name=label or (s or {}).get("name") or default, mark=mark,
                 status="exited" if dead == "1" else (s or {}).get("status", ""), active=active == "1",
                 cwd=(s or {}).get("cwd"))
+            if dead != "1" and not job and kind != "shell":
+                if s and s.get("sessionId") and s.get("cwd"):
+                    snapshot[win] = (s["sessionId"], s["cwd"])
+                elif win in previous:
+                    snapshot[win] = previous[win]
             if self.settings["branch"] and s:
                 row["branch"] = self.git_branch(s.get("cwd"))
             rows.append(row)
+        if rows and snapshot != previous and restore.save(dict(snapshot.values())):
+            self.remembered = snapshot
         for s in sorted(found.values(), key=lambda s: s.get("startedAt", 0)):
             job = s.get("sessionId", "")[:8]
             row = dict(key="p%d" % s["pid"], win=None, name=s.get("name") or "Unnamed session", mark="",
@@ -648,7 +657,10 @@ class Deck:
                 return self.say("Close it in its window")
             busy = "It's still working. " if r["status"] in WORKING else ""
             if (self.ask(busy + "Close? y/n") or "").lower().startswith("y"):
-                tmux.sessions("kill-window", "-t", r["win"])
+                if not tmux.sessions("kill-window", "-t", r["win"]).returncode:
+                    remembered = getattr(self, "remembered", {})
+                    if remembered.pop(r["win"], None):
+                        restore.save(dict(remembered.values()))
         elif c == "q":
             tmux.detach()
         elif c in ("\x1b", "\t", curses.KEY_RIGHT):

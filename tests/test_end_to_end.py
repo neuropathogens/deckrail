@@ -1,4 +1,6 @@
 """Drives the real program in a pseudo-terminal, with a stand-in for Claude Code."""
+import glob
+import json
 import os
 import shutil
 import struct
@@ -152,6 +154,29 @@ class EndToEnd(unittest.TestCase):
     def setUp(self):
         self.d = WindowsDriver() if WINDOWS else Driver()
         self.addCleanup(self.d.close)
+
+    @unittest.skipIf(WINDOWS, "requires a pseudo-terminal")
+    def test_confirm_restore_after_restart(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "first session")
+        session = glob.glob(os.path.join(d.home, ".claude", "sessions", "*.json"))[0]
+        with open(session) as f:
+            info = json.load(f)
+        info.update(cwd=d.project, sessionId="old-id")
+        with open(session, "w") as f:
+            json.dump(info, f)
+        saved = os.path.join(d.home, ".config", "deckrail", "sessions.json")
+        d.wait(lambda: os.path.isfile(saved), "saved session")
+        with open(saved) as f:
+            self.assertEqual(json.load(f), {"old-id": d.project})
+        d.tmux("ui", "kill-server")
+        d.proc.wait(10)
+        d.tmux("s", "kill-server")
+        d.open()
+        d.wait(lambda: b"Resume old-id" in d.output, "restore question")
+        self.assertFalse(d.tmux("s", "list-windows"))
+        d.type("y\n")
+        d.wait(lambda: "--resume old-id" in d.tmux("s", "capture-pane", "-p"), "resume argument")
 
     def test_a_working_day(self):
         d = self.d

@@ -1,0 +1,64 @@
+"""Keep a private snapshot of interactive sessions owned by deckrail."""
+import json
+import os
+import re
+import tempfile
+
+from deckrail import claude, settings, tmux
+
+
+def path():
+    return os.path.join(os.path.dirname(settings.default_path()), "sessions.json")
+
+
+def load():
+    try:
+        with open(path(), encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(saved, dict):
+        return {}
+    return {key: cwd for key, cwd in saved.items()
+            if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", key)
+            and isinstance(cwd, str) and "\0" not in cwd and os.path.isabs(cwd)}
+
+
+def save(snapshot):
+    folder = os.path.dirname(path())
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        f = tempfile.NamedTemporaryFile(dir=folder, mode="w", delete=False)
+        try:
+            with f:
+                json.dump(snapshot, f)
+            os.replace(f.name, path())
+        finally:
+            if os.path.exists(f.name):
+                os.unlink(f.name)
+        return True
+    except OSError:
+        return False
+
+
+def offer():
+    if not tmux.sessions("has-session", "-t", "main").returncode:
+        return
+    first = True
+    for key, cwd in load().items():
+        if not os.path.isdir(cwd):
+            continue
+        try:
+            answer = input("Resume %s in %r? [y/N] " % (key[:8], cwd))
+        except (EOFError, KeyboardInterrupt):
+            break
+        if answer.strip().lower() not in ("y", "yes"):
+            continue
+        args = ("new-session", "-d", "-s", "main") if first else ("new-window", "-t", "main:")
+        result = tmux.sessions(*args, "-c", cwd, *claude.command(settings.Settings(), "--resume", key))
+        if result.returncode:
+            print("Could not resume " + key[:8] + ": " + result.stderr.strip())
+        elif first:
+            tmux.load_common("s")
+            tmux.sessions("set", "-s", "copy-command", tmux.copy_command())
+            first = False
