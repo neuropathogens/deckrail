@@ -1099,6 +1099,12 @@ class Focus(unittest.TestCase):
             self.assertIs(terminals.focus("/dev/x"), terminals.FocusResult.WINDOW_FOCUSED)
             self.assertIs(terminals.focus("/dev/y"), terminals.FocusResult.NOT_FOUND)
 
+    @mock.patch.dict(os.environ)
+    @mock.patch.object(terminals, "run")
+    def test_kitty_skips_commands_without_socket(self, run):
+        os.environ.pop("KITTY_LISTEN_ON", None)
+        self.assertIs(terminals.kitty("/dev/pts/2"), terminals.FocusResult.NOT_FOUND)
+        run.assert_not_called()
 
     @mock.patch.dict(terminals.os.environ, {"KITTY_LISTEN_ON": "unix:/tmp/test-kitty"})
     @mock.patch.object(terminals, "_process_tty", side_effect={42: "/dev/pts/2"}.get)

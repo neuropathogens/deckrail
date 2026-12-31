@@ -136,22 +136,22 @@ deckrail runs two private tmux servers: one owns your sessions, the other draws 
 
 Status comes from the files Claude Code keeps in `~/.claude/sessions`. deckrail only reads them, and sends nothing over the network. That format is undocumented, so a Claude Code update could break the status marks. If that happens, please open an issue.
 
-In **Other windows**, Enter focuses a session in macOS Terminal or Konsole.
+In **Other windows**, Enter focuses a session in macOS Terminal, Konsole, or kitty.
 Konsole tab selection needs `busctl`. Raising the Konsole window also needs
 X11 and `xdotool`. On Wayland, deckrail can select the tab and asks you to
 switch to the window.
+
+On Linux, set `allow_remote_control socket-only` in `kitty.conf` and start
+kitty with a private socket (for example,
+`kitty --listen-on unix:"$XDG_RUNTIME_DIR/kitty-{kitty_pid}"`). Keep this
+socket private because it grants control of the terminal.
+
+deckrail reads `KITTY_LISTEN_ON` when the layout starts. If you change it,
+run `deckrail reload` from inside kitty. If the variable is unset, deckrail
+skips kitty. It matches sessions by the shell process's tty under `/proc`.
 
 [Adding your terminal](CONTRIBUTING.md#adding-a-terminal) is a good first contribution.
 
 ## License
 
 MIT. This is an independent project, not made or endorsed by Anthropic.
-
-### Focusing kitty sessions on Linux
-
-For **Other windows**, start kitty with a private socket (for example,
-`kitty --listen-on unix:"$XDG_RUNTIME_DIR/kitty-{kitty_pid}"`) and set
-`allow_remote_control socket-only` in kitty.conf. Run deckrail with the
-corresponding `KITTY_LISTEN_ON` environment variable. Keep this socket
-private because it grants control of the terminal. Without it, deckrail
-skips kitty. Matching uses the shell process's tty under /proc.
