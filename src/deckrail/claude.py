@@ -10,8 +10,12 @@ import operator
 import os
 import shutil
 
-from deckrail import windows
+from deckrail import tmux, windows
 from deckrail.tmux import WINDOWS, program, run
+
+SEP = "|#|"
+WINDOW_FORMAT = SEP.join(["#{window_id}", "#{window_active}", "#{pane_pid}", "#{pane_dead}",
+                          "#{@kind}", "#{@job}", "#{@star}", "#{@section}", "#{@mark}", "#{@label}"])
 
 WORKING = {"busy"}
 NEEDS_YOU = {"waiting", "blocked"}
@@ -86,3 +90,33 @@ def in_pane(pid, sessions):
     if WINDOWS and pid not in sessions:  # claude.cmd starts Claude as a child
         return windows.descendant(pid, sessions, windows.parents())
     return pid
+
+
+def discover(processes):
+    """Return (windows, extra) for tmux windows and eligible unattached live sessions."""
+    found = live_sessions(processes)
+    attached, jobs = [], set()
+    for line in tmux.sessions("list-windows", "-t", "main", "-F", WINDOW_FORMAT).stdout.splitlines():
+        p = line.split(SEP, 9)
+        if len(p) != 10:
+            continue
+        win, active, pid, dead, kind, job, star, section, mark, label = p
+        s = found.pop(in_pane(int(pid), found), None) if pid.isdigit() else None
+        if job:
+            jobs.add(job)
+            s = next((x for x in found.values() if x.get("sessionId", "").startswith(job)), None)
+        default = {"shell": "shell", "resume": "Resume a session"}.get(kind, "New session")
+        attached.append(dict(
+            win=win, active=active == "1", dead=dead == "1", kind=kind,
+            job=job, star=star == "1", custom=section, mark=mark,
+            name=label or (s or {}).get("name") or default, session=s))
+    extra = []
+    for s in sorted(found.values(), key=lambda s: s.get("startedAt", 0)):
+        job = s.get("sessionId", "")[:8]
+        name = s.get("name") or "Unnamed session"
+        if s.get("kind") == "interactive":
+            if s.get("entrypoint") == "cli" and s["tty"]:
+                extra.append(dict(section="Other windows", name=name, session=s, tty=s["tty"]))
+        elif job not in jobs:
+            extra.append(dict(section="Background", name=name, session=s, job=job))
+    return attached, extra

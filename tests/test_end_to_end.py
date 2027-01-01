@@ -27,7 +27,7 @@ class Driver:
         self.home = os.path.realpath(tempfile.mkdtemp(prefix="dr"))
         self.project = os.path.join(self.home, "api")
         os.mkdir(self.project)
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "CLAUDE", "DECK"))}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "CLAUDE", "DECK", "XDG_"))}
         self.env.update(HOME=self.home, TMUX_TMPDIR=self.home, DECKRAIL_SOCKET=SOCKET, TERM="xterm-256color",
                         DECKRAIL_CLAUDE=os.path.join(TESTS, "fake-claude"), SHELL="/bin/sh", LANG="en_US.UTF-8",
                         CLAUDE_CODE_MESSAGING_TOKEN="secret")
@@ -45,8 +45,9 @@ class Driver:
     def drain(self, fd):
         try:
             while True:
-                self.output = os.read(fd, 65536)
-                if b"\x1b[c" in self.output:
+                chunk = os.read(fd, 65536)
+                self.output = self.output[-8192:] + chunk
+                if b"\x1b[c" in chunk:
                     os.write(fd, b"\x1b[?1;2c")  # answer tmux's "what terminal are you?"
         except OSError:
             pass
@@ -98,7 +99,7 @@ class WindowsDriver(Driver):
         for name in ("fake_claude.cmd", "fake_claude.py"):
             shutil.copy(os.path.join(TESTS, name), self.home)
         self.code = os.path.join(self.home, "exit code")
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "PSMUX", "CLAUDE", "DECK"))}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "PSMUX", "CLAUDE", "DECK", "XDG_"))}
         self.env.update(USERPROFILE=self.home, DECKRAIL_SOCKET=SOCKET, PYTHONUTF8="1",
                         DECKRAIL_CLAUDE=os.path.join(self.home, "fake_claude.cmd"),
                         CLAUDE_CODE_MESSAGING_TOKEN="secret")
@@ -168,12 +169,17 @@ class EndToEnd(unittest.TestCase):
         saved = os.path.join(d.home, ".config", "deckrail", "sessions.json")
         d.wait(lambda: os.path.isfile(saved), "saved session")
         with open(saved) as f:
-            self.assertEqual(json.load(f), {"old-id": d.project})
+            self.assertEqual(json.load(f), {"old-id": {"cwd": d.project, "name": "api"}})
+        pid = int(d.tmux("ui", "display", "-p", "-t", "deck:0.1", "#{pane_pid}"))
         d.tmux("ui", "kill-server")
         d.proc.wait(10)
+        d.wait(lambda: subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode != 0,
+               "old main pane to exit")
         d.tmux("s", "kill-server")
+        d.wait(lambda: not d.tmux("ui", "list-sessions") and not d.tmux("s", "list-sessions"),
+               "both servers to stop")
         d.open()
-        d.wait(lambda: b"Resume old-id" in d.output, "restore question")
+        d.wait(lambda: b"Resume 'api' (old-id)" in d.output, "restore question")
         self.assertFalse(d.tmux("s", "list-windows"))
         d.type("y\n")
         d.wait(lambda: "--resume old-id" in d.tmux("s", "capture-pane", "-p"), "resume argument")
@@ -203,11 +209,26 @@ class EndToEnd(unittest.TestCase):
         d.type("s")
         d.wait(lambda: "Shells" in d.sidebar(), "a shell")
 
+        st_json = d.cli("status", "--json")
+        self.assertEqual(st_json.returncode, 0, st_json.stderr)
+        open_items = json.loads(st_json.stdout)
+        self.assertEqual(len(open_items), 2)
+        self.assertEqual(sorted(item["status"] for item in open_items), ["idle", "waiting"])
+        self.assertTrue(all(set(item.keys()) == {"name", "status"} for item in open_items))
+        st_text = d.cli("status")
+        self.assertEqual(st_text.returncode, 0, st_text.stderr)
+        self.assertEqual(len(st_text.stdout.splitlines()), 2)
+
         d.type("\x1bs")
         d.wait(lambda: d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_active}").strip() == "1", "focus")
         d.type("q")
         self.assertEqual(d.exit_code(), 0)
         self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 3)
+
+        closed_json = d.cli("status", "--json")
+        self.assertEqual(closed_json.returncode, 0, closed_json.stderr)
+        self.assertEqual(json.loads(closed_json.stdout), open_items)
+        self.assertEqual(d.cli("status").stdout, st_text.stdout)
 
         self.assertEqual(d.cli("reload").returncode, 0)
         d.open()
@@ -219,6 +240,8 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 3)
         self.assertEqual(d.cli("stop", "--yes").returncode, 0)
         self.assertEqual(d.tmux("s", "list-windows", "-t", "main"), "")
+        self.assertEqual(json.loads(d.cli("status", "--json").stdout), [])
+        self.assertEqual(d.cli("status").stdout, "")
 
     def focus_sidebar(self):
         def focused():

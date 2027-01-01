@@ -7,7 +7,7 @@ import threading
 import time
 import unicodedata
 
-from deckrail import claude, restore, terminals, tmux
+from deckrail import claude, restore, terminals, tmux, windows
 from deckrail.claude import NEEDS_YOU, WORKING
 from deckrail.settings import PERMISSIONS, WIDTHS, Settings
 
@@ -16,7 +16,7 @@ if tmux.WINDOWS:
 else:
     import curses
 
-SEP = "|#|"
+SEP = claude.SEP
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SHORTCUTS = "123456789n"
 ESCAPE_TIMEOUT = 25
@@ -39,7 +39,7 @@ HELP = [
         "⌥1-9 switch session", "⌥n   new session", "⌥s   toggle focus",
     ]),
     ("Sidebar", [
-        "↑/k ↓/j  select", "Enter    open/toggle", "Space toggle section",
+        "↑/k ↓/j select  w next", "Enter    open/toggle", "Space toggle section",
         "1-9 switch session", "n new  d same  f pick", "r resume   s shell",
         "e rename   x close", "* star  u mark unread", "m section  c mark",
         "J/K move down/up", "Esc/Tab/→ to session", ", settings   / search",
@@ -55,21 +55,24 @@ if tmux.WINDOWS:
     HELP = [(title, [t.replace("⌥", "Alt+") for t in lines]) for title, lines in HELP]
 SETTINGS = [("title", "Name"), ("theme", "Theme"), ("permissions", "New session permissions"),
             ("width", "Width"), ("hints", "Key hints"), ("branch", "Git branch")]
-if sys.platform in ("darwin", "linux"):
+if sys.platform in ("darwin", "linux", "win32"):
     SETTINGS.append(("notifications", "Desktop notifications"))
 
 
 def notify(name, waiting):
     """Keep names out of the script and slow or missing helpers out of the refresh loop."""
     text = ("Waiting for you: " if waiting else "Finished: ") + name.replace("\0", "")
+    helper = tmux.run
     if sys.platform == "darwin":
         script = 'on run argv\ndisplay notification (item 1 of argv) with title "deckrail"\nend run'
         command = ("osascript", "-e", script, text)
     elif sys.platform == "linux":
         command = ("notify-send", "--", "deckrail", html.escape(text, quote=False))
+    elif sys.platform == "win32":
+        helper, command = windows.toast, ("deckrail", text)
     else:
         return
-    threading.Thread(target=tmux.run, args=command, daemon=True).start()
+    threading.Thread(target=helper, args=command, daemon=True).start()
 
 
 def shortcut_key(c):
@@ -183,6 +186,7 @@ class Deck:
         self.last = {}          # key -> previous status
         self.waiting_since = {} # key -> monotonic time when its current attention status began
         self.branch_cache = {}  # cwd -> (time, branch)
+        self.remembered = {}
         self.procs = claude.Processes()
         self.msg, self.msg_until = "", 0
         self.active = None
@@ -196,49 +200,40 @@ class Deck:
 
     # ---- data -------------------------------------------------------------
     def refresh(self):
-        found = claude.live_sessions(self.procs)
-        fmt = SEP.join(["#{window_id}", "#{window_active}", "#{pane_pid}", "#{pane_dead}",
-                        "#{@kind}", "#{@job}", "#{@star}", "#{@section}", "#{@mark}", "#{@label}"])
-        rows, jobs = [], set()
-        previous = getattr(self, "remembered", {})
+        attached, extra = claude.discover(self.procs)
+        rows = []
         snapshot = {}
-        for line in tmux.sessions("list-windows", "-t", "main", "-F", fmt).stdout.splitlines():
-            p = line.split(SEP, 9)
-            if len(p) != 10:
-                continue
-            win, active, pid, dead, kind, job, star, section, mark, label = p
-            s = found.pop(claude.in_pane(int(pid), found), None) if pid.isdigit() else None
-            if job:
-                jobs.add(job)
-                s = next((x for x in found.values() if x.get("sessionId", "").startswith(job)), None)
-            default = {"shell": "shell", "resume": "Resume a session"}.get(kind, "New session")
+        for w in attached:
+            s = w["session"]
             row = dict(
-                key=win, win=win, kind=kind, star=star == "1", custom=section,
-                section=STARRED if star == "1" else section or ("Shells" if kind == "shell" else "Sessions"),
-                name=label or (s or {}).get("name") or default, mark=mark,
-                status="exited" if dead == "1" else (s or {}).get("status", ""), active=active == "1",
+                key=w["win"], win=w["win"], kind=w["kind"], star=w["star"], custom=w["custom"],
+                section=STARRED if w["star"] else w["custom"] or ("Shells" if w["kind"] == "shell" else "Sessions"),
+                name=w["name"], mark=w["mark"],
+                status="exited" if w["dead"] else (s or {}).get("status", ""), active=w["active"],
                 cwd=(s or {}).get("cwd"))
-            if dead != "1" and not job and kind != "shell":
+            win = w["win"]
+            if not w["dead"] and not w["job"] and w["kind"] != "shell":
                 if s and s.get("sessionId") and s.get("cwd"):
-                    snapshot[win] = (s["sessionId"], s["cwd"])
-                elif win in previous:
-                    snapshot[win] = previous[win]
+                    snapshot[win] = (s["sessionId"], {"cwd": s["cwd"], "name": w["name"]})
+                elif win in self.remembered:
+                    snapshot[win] = self.remembered[win]
             if self.settings["branch"] and s:
                 row["branch"] = self.git_branch(s.get("cwd"))
             rows.append(row)
-        if rows and snapshot != previous and restore.save(dict(snapshot.values())):
+        if rows and snapshot != self.remembered and restore.save(dict(snapshot.values())):
             self.remembered = snapshot
-        for s in sorted(found.values(), key=lambda s: s.get("startedAt", 0)):
-            job = s.get("sessionId", "")[:8]
-            row = dict(key="p%d" % s["pid"], win=None, name=s.get("name") or "Unnamed session", mark="",
-                       status=s.get("status", ""), active=False, cwd=s.get("cwd"))
+        for e in extra:
+            s = e["session"]
+            row = dict(key="p%d" % s["pid"], win=None, name=e["name"], mark="",
+                       status=s.get("status", ""), active=False, cwd=s.get("cwd"),
+                       section=e["section"])
             if self.settings["branch"]:
                 row["branch"] = self.git_branch(s.get("cwd"))
-            if s.get("kind") == "interactive":
-                if s.get("entrypoint") == "cli" and s["tty"]:
-                    rows.append(dict(row, section="Other windows", tty=s["tty"]))
-            elif job not in jobs:
-                rows.append(dict(row, section="Background", job=job))
+            if "tty" in e:
+                row["tty"] = e["tty"]
+            else:
+                row["job"] = e["job"]
+            rows.append(row)
         self.sections = ordered(list(dict.fromkeys(r["section"] for r in rows)), self.settings["sections"])
         rows.sort(key=lambda r: self.sections.index(r["section"]))
 
@@ -528,6 +523,19 @@ class Deck:
         finally:
             self.scr.timeout(250)
 
+    def next_waiting(self):
+        """Open the next session that is waiting, or else the next unread one."""
+        # Start after the selected row and wrap around, so repeated presses move on.
+        i = next((n for n, r in enumerate(self.nav) if r["key"] == self.cursor), -1)
+        order = self.nav[i + 1:] + self.nav[:i + 1]
+        rows = [r for r in order if "header" not in r]
+        found = (next((r for r in rows if r["status"] in NEEDS_YOU), None)
+                 or next((r for r in rows if r["key"] in self.unread), None))
+        if found:
+            self.activate(found)
+        else:
+            self.say("Nothing is waiting")
+
     def current(self):
         return next((r for r in self.nav if r["key"] == self.cursor), None)
 
@@ -603,6 +611,8 @@ class Deck:
             self.reveal = True
         elif c == ",":
             self.editing = 0
+        elif c == "w":
+            self.next_waiting()
         elif c == "u" and r and "header" not in r:
             self.unread.add(r["key"])
             self.manual_unread.add(r["key"])
@@ -658,7 +668,7 @@ class Deck:
             busy = "It's still working. " if r["status"] in WORKING else ""
             if (self.ask(busy + "Close? y/n") or "").lower().startswith("y"):
                 if not tmux.sessions("kill-window", "-t", r["win"]).returncode:
-                    remembered = getattr(self, "remembered", {})
+                    remembered = self.remembered
                     if remembered.pop(r["win"], None):
                         restore.save(dict(remembered.values()))
         elif c == "q":

@@ -1,5 +1,10 @@
-"""What deckrail needs to know about processes on Windows, straight from kernel32."""
+"""What deckrail needs from Windows: processes, straight from kernel32, and notifications."""
 import ctypes
+import ntpath
+import os
+import re
+import subprocess
+import threading
 from ctypes import wintypes
 
 STILL_ACTIVE = 259
@@ -75,3 +80,37 @@ def descendant(pid, candidates, parent):
         if at == pid and (best is None or depth < best[0]):
             best = depth, candidate
     return best and best[1]
+
+CREATE_NO_WINDOW = 0x08000000
+NOT_IN_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+# Windows only shows notifications from a sender it knows. A name of our own would have
+# to be registered first, so this is the id that Windows PowerShell has on every PC.
+SENDER = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+TOAST = r"""
+[void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+[void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]
+$xml = [Windows.Data.Xml.Dom.XmlDocument]::new()
+$xml.LoadXml('<toast><visual><binding template=''ToastGeneric''><text/><text/></binding></visual></toast>')
+$lines = $xml.GetElementsByTagName('text')
+[void]$lines.Item(0).AppendChild($xml.CreateTextNode($env:DECKRAIL_TITLE))
+[void]$lines.Item(1).AppendChild($xml.CreateTextNode($env:DECKRAIL_TEXT))
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('%s').Show($toast)
+""" % SENDER
+one_toast = threading.Lock()
+
+def toast(title, text):
+    """Show a notification with the PowerShell 5.1 that is part of Windows. Version 7 can't do it.
+
+    The script is always the same. The words are only data: they travel in the environment
+    and become text nodes, so nothing in them can run.
+    """
+    shell = ntpath.join(os.environ.get("SystemRoot", r"C:\Windows"), r"System32\WindowsPowerShell\v1.0\powershell.exe")
+    words = {"DECKRAIL_TITLE": NOT_IN_XML.sub("", title), "DECKRAIL_TEXT": NOT_IN_XML.sub("", text)}
+    try:
+        with one_toast:  # several sessions can finish at once, and each PowerShell takes a while
+            subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", TOAST], env={**os.environ, **words},
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=CREATE_NO_WINDOW, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass

@@ -19,9 +19,11 @@ def load():
         return {}
     if not isinstance(saved, dict):
         return {}
-    return {key: cwd for key, cwd in saved.items()
+    return {key: item for key, item in saved.items()
             if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", key)
-            and isinstance(cwd, str) and "\0" not in cwd and os.path.isabs(cwd)}
+            and isinstance(item, dict) and isinstance(item.get("name"), str)
+            and isinstance(item.get("cwd"), str) and "\0" not in item["cwd"]
+            and os.path.isabs(item["cwd"])}
 
 
 def save(snapshot):
@@ -45,15 +47,23 @@ def offer():
     if not tmux.sessions("has-session", "-t", "main").returncode:
         return
     first = True
-    for key, cwd in load().items():
-        if not os.path.isdir(cwd):
+    saved = load()
+    if not saved:
+        return
+    live = {s.get("sessionId") for s in claude.live_sessions(claude.Processes()).values()}
+    remaining = False
+    for key, item in saved.items():
+        cwd = item["cwd"]
+        if key in live or not os.path.isdir(cwd):
             continue
-        try:
-            answer = input("Resume %s in %r? [y/N] " % (key[:8], cwd))
-        except (EOFError, KeyboardInterrupt):
-            break
-        if answer.strip().lower() not in ("y", "yes"):
-            continue
+        if not remaining:
+            try:
+                answer = input("Resume %r (%s) in %r? [y/N/a for all] " % (item["name"], key[:8], cwd))
+            except (EOFError, KeyboardInterrupt):
+                break
+            remaining = answer.strip().lower() == "a"
+            if not remaining and answer.strip().lower() not in ("y", "yes"):
+                continue
         args = ("new-session", "-d", "-s", "main") if first else ("new-window", "-t", "main:")
         result = tmux.sessions(*args, "-c", cwd, *claude.command(settings.Settings(), "--resume", key))
         if result.returncode:
