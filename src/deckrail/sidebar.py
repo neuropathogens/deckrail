@@ -268,12 +268,34 @@ class Deck:
         self.branch_cache[cwd] = (now, branch)
         return branch
 
+    def search_match(self, row):
+        """Return the matching field and display value, in name/folder/branch order."""
+        query = self.search.casefold()
+        if query in row["name"].casefold():
+            return "name", row["name"]
+        cwd = row.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            folder = os.path.normpath(cwd)
+            home = os.path.normpath(os.path.expanduser("~"))
+            try:
+                # Compare whole path components, not a prefix such as /home/me-other.
+                if os.path.normcase(os.path.commonpath((home, folder))) == os.path.normcase(home):
+                    relative = os.path.relpath(folder, home)
+                    folder = "~" if relative == "." else os.path.join("~", relative)
+            except ValueError:  # relative path or a different Windows drive
+                pass
+            if query in folder.casefold():
+                return "folder", folder
+        branch = row.get("branch")
+        if self.settings["branch"] and isinstance(branch, str) and branch and query in branch.casefold():
+            return "branch", branch
+        return None
+
     def arrange(self):
         """Work out what is visible. A collapsed section still shows rows that need attention."""
         self.nav = []
         for name in self.sections:
-            matches = [r for r in self.rows if r["section"] == name and
-                       self.search.casefold() in r["name"].casefold()]
+            matches = [r for r in self.rows if r["section"] == name and self.search_match(r)]
             if self.search and not matches:
                 continue
             closed = name in self.settings["collapsed"] and not self.search
@@ -281,8 +303,10 @@ class Deck:
             self.nav += [r for r in matches if not closed or self.loud(r)]
         if self.cursor not in [i["key"] for i in self.nav]:
             keys = {i["key"] for i in self.nav}
-            self.cursor = self.active if self.active in keys else next(
-                (i["key"] for i in self.nav if "header" not in i), None)
+            name_hit = next((i["key"] for i in self.nav if self.search and "header" not in i
+                             and self.search_match(i)[0] == "name"), None)
+            self.cursor = name_hit or (self.active if self.active in keys else next(
+                (i["key"] for i in self.nav if "header" not in i), None))
 
     def loud(self, r):
         return r["active"] or r["key"] in self.unread or r["status"] in NEEDS_YOU
@@ -592,8 +616,16 @@ class Deck:
                     self.reveal = True
                 return
             self.arrange()
-            if self.search and self.current() and "header" in self.current():
-                self.cursor = next((r["key"] for r in self.nav if "header" not in r), self.cursor)
+            if self.search:
+                matches = [r for r in self.nav if "header" not in r]
+                # A typed query defaults to a name hit, even when a folder hit is
+                # active or belongs to an earlier section. Arrow keys can override it.
+                first_name = next((r for r in matches if self.search_match(r)[0] == "name"), None)
+                if first_name:
+                    self.cursor = first_name["key"]
+                elif matches and (not self.current() or "header" in self.current()):
+                    self.cursor = matches[0]["key"]
+                self.reveal = True
             return
         if c == "/" and self.editing is None:
             self.searching = True
@@ -766,7 +798,24 @@ class Deck:
                 lines += [(None, ""), (r, None)]
             else:
                 lines.append((r, number[r["key"]]))
-                if r.get("branch"):
+                match = self.search_match(r) if self.search else None
+                if match and match[0] != "name":
+                    field, value = match
+                    label = "  %s: " % field
+                    detail = value
+                    if width(label + value) > w - 1:
+                        # Keep the actual matching part on screen when a long path
+                        # would otherwise hide it beyond the right edge.
+                        offset = value.casefold().find(self.search.casefold())
+                        folded = 0
+                        for start, char in enumerate(value):
+                            folded += len(char.casefold())
+                            if folded > offset:
+                                if width(label + value[:start] + self.search) > w - 1:
+                                    detail = ("…" if start else "") + value[start:]
+                                break
+                    lines.append(({"branch_line": True, "session": r}, label + detail))
+                if r.get("branch") and not (match and match[0] == "branch"):
                     lines.append(({"branch_line": True, "session": r}, "  " + r["branch"]))
             last = n + 1 == len(self.nav) or "header" in self.nav[n + 1]
             if last and (r.get("header") or r.get("section")) == "Sessions":
