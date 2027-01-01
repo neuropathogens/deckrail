@@ -47,6 +47,35 @@ class Text(unittest.TestCase):
         self.assertEqual(sidebar.fit("a\x1b[b\n", 4), "a[b ")
 
 
+
+class ITerm2Focus(unittest.TestCase):
+    def test_matching_session_is_focused(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run", return_value=mock.Mock(stdout="ok\n")) as call:
+            self.assertTrue(terminals.iterm2("/dev/ttys003"))
+        call.assert_called_once_with(
+            "osascript", "-e", terminals.ITERM2, "/dev/ttys003"
+        )
+        self.assertIn('if application "iTerm2" is not running', terminals.ITERM2)
+        self.assertIn('if tty of s is (item 1 of argv)', terminals.ITERM2)
+        self.assertIn('select t', terminals.ITERM2)
+        self.assertIn('select s', terminals.ITERM2)
+
+    def test_no_matching_session_or_app_not_running(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run", return_value=mock.Mock(stdout="no\n")):
+            self.assertFalse(terminals.iterm2("/dev/ttys003"))
+
+    def test_other_platform_never_calls_osascript(self):
+        with mock.patch.object(terminals.sys, "platform", "linux"), \
+             mock.patch.object(terminals, "run") as call:
+            self.assertFalse(terminals.iterm2("/dev/ttys003"))
+            call.assert_not_called()
+
+    def test_registered_in_terminal_adapters(self):
+        self.assertIn(terminals.iterm2, terminals.TERMINALS)
+
+
 class FolderCompletion(unittest.TestCase):
     def test_directory_only_matches_and_common_prefix(self):
         with tempfile.TemporaryDirectory() as root:
