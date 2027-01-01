@@ -88,7 +88,7 @@ In the sidebar:
 | `J` `K` | move the session or section down / up |
 | `Enter` on a section | collapse or expand it |
 | `,` | settings (including Git branch display) |
-| `/` | filter sessions by name; Enter opens a match, Esc clears |
+| `/` | filter by name, folder (`~` for home) or visible Git branch; Enter prefers a name match, ↑/↓ choose, Esc clears |
 | `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |
 | `q` | quit; sessions keep running |
 
