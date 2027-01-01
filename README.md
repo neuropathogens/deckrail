@@ -76,6 +76,7 @@ In the sidebar:
 | `↑` `↓` `Enter` | choose and open |
 | `n` / `f` | new session here / in another folder |
 | `d` | new session in the selected session's folder |
+| `b` | branch: open a copy of the selected conversation, leaving the original running |
 | `r` | resume an earlier session |
 | `s` | open a shell |
 | `e` / `x` | rename / close |
@@ -90,6 +91,8 @@ In the sidebar:
 | `/` | filter sessions by name; Enter opens a match, Esc clears |
 | `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |
 | `q` | quit; sessions keep running |
+
+After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json. Running sessions are skipped. Running `deckrail stop` clears the list.
 
 You can also click a row, section or setting. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
 
@@ -145,5 +148,3 @@ Bringing a session in another window to the front works in macOS Terminal so far
 ## License
 
 MIT. This is an independent project, not made or endorsed by Anthropic.
-
-After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json. Running sessions are skipped. Running `deckrail stop` clears the list.

@@ -4,8 +4,8 @@ dir="$HOME/.claude/sessions"
 mkdir -p "$dir"
 trap 'rm -f "$dir/$$.json"' EXIT
 write() {
-  printf '{"pid":%s,"sessionId":"fake-%s","startedAt":%s,"kind":"interactive","entrypoint":"cli","name":"%s","nameSource":"user","status":"%s"}' \
-    "$$" "$$" "$$" "$(basename "$PWD")" "$1" > "$dir/$$.tmp" && mv "$dir/$$.tmp" "$dir/$$.json"
+  printf '{"pid":%s,"sessionId":"fake-%s","startedAt":%s,"cwd":"%s","kind":"interactive","entrypoint":"cli","name":"%s","nameSource":"user","status":"%s"}' \
+    "$$" "$$" "$$" "$PWD" "$(basename "$PWD")" "$1" > "$dir/$$.tmp" && mv "$dir/$$.tmp" "$dir/$$.json"
 }
 write idle
 echo "args=[$*]"

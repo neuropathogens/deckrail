@@ -167,9 +167,16 @@ class EndToEnd(unittest.TestCase):
         with open(session, "w") as f:
             json.dump(info, f)
         saved = os.path.join(d.home, ".config", "deckrail", "sessions.json")
-        d.wait(lambda: os.path.isfile(saved), "saved session")
-        with open(saved) as f:
-            self.assertEqual(json.load(f), {"old-id": {"cwd": d.project, "name": "api"}})
+
+        def snapshot_updated():
+            # The first refresh may have saved the original fake session ID.
+            try:
+                with open(saved) as f:
+                    return json.load(f) == {"old-id": {"cwd": d.project, "name": "api"}}
+            except FileNotFoundError:
+                return False
+
+        d.wait(snapshot_updated, "saved session with updated ID")
         pid = int(d.tmux("ui", "display", "-p", "-t", "deck:0.1", "#{pane_pid}"))
         d.tmux("ui", "kill-server")
         d.proc.wait(10)
@@ -242,6 +249,30 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(d.tmux("s", "list-windows", "-t", "main"), "")
         self.assertEqual(json.loads(d.cli("status", "--json").stdout), [])
         self.assertEqual(d.cli("status").stdout, "")
+
+    def test_branching_a_session(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+
+        def windows():
+            return d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}").split()
+
+        first = windows()[0]
+        self.focus_sidebar()
+        d.type("b")
+        d.wait(lambda: len(windows()) == 2, "the branched session")
+        copy = windows()[1]
+        d.wait(lambda: "--fork-session" in d.tmux("s", "capture-pane", "-p", "-J", "-t", copy), "the copy")
+        self.assertIn("--resume fake-", d.tmux("s", "capture-pane", "-p", "-J", "-t", copy))
+        self.assertIn(first, windows())
+
+        self.focus_sidebar()
+        d.type("s")
+        d.wait(lambda: "Shells" in d.sidebar(), "a shell")
+        self.focus_sidebar()
+        d.type("b")
+        d.wait(lambda: "Shells can't be branched" in d.sidebar(), "the message")
+        self.assertEqual(len(windows()), 3)
 
     def focus_sidebar(self):
         def focused():

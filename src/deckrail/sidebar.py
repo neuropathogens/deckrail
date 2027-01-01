@@ -39,7 +39,7 @@ HELP = [
         "⌥1-9 switch session", "⌥n   new session", "⌥s   toggle focus",
     ]),
     ("Sidebar", [
-        "↑/k ↓/j select  w next", "Enter    open/toggle", "Space toggle section",
+        "↑/k ↓/j select  w next", "Enter    open/toggle", "Space toggle  b copy",
         "1-9 switch session", "n new  d same  f pick", "r resume   s shell",
         "e rename   x close", "* star  u mark unread", "m section  c mark",
         "J/K move down/up", "Esc/Tab/→ to session", ", settings   / search",
@@ -210,7 +210,7 @@ class Deck:
                 section=STARRED if w["star"] else w["custom"] or ("Shells" if w["kind"] == "shell" else "Sessions"),
                 name=w["name"], mark=w["mark"],
                 status="exited" if w["dead"] else (s or {}).get("status", ""), active=w["active"],
-                cwd=(s or {}).get("cwd"))
+                cwd=(s or {}).get("cwd"), sid=(s or {}).get("sessionId"))
             win = w["win"]
             if not w["dead"] and not w["job"] and w["kind"] != "shell":
                 if s and s.get("sessionId") and s.get("cwd"):
@@ -225,7 +225,7 @@ class Deck:
         for e in extra:
             s = e["session"]
             row = dict(key="p%d" % s["pid"], win=None, name=e["name"], mark="",
-                       status=s.get("status", ""), active=False, cwd=s.get("cwd"),
+                       status=s.get("status", ""), active=False, cwd=s.get("cwd"), sid=s.get("sessionId"),
                        section=e["section"])
             if self.settings["branch"]:
                 row["branch"] = self.git_branch(s.get("cwd"))
@@ -322,6 +322,20 @@ class Deck:
 
     def new(self, cwd=None):
         self.open_window(claude.command(self.settings), cwd=cwd)
+
+    def branch(self, r):
+        """Open a copy of a session's conversation; the original is left as it is."""
+        sid, cwd = r.get("sid"), r.get("cwd")
+        if r.get("kind") == "shell":
+            self.say("Shells can't be branched")
+        elif not isinstance(sid, str) or not sid:
+            self.say("No session id yet")
+        elif not isinstance(cwd, str) or not cwd:
+            self.say("Folder unknown")
+        elif not os.path.isdir(cwd):
+            self.say("No such folder")
+        else:
+            self.open_window(claude.command(self.settings, "--resume", sid, "--fork-session"), cwd=cwd)
 
     def option(self, r, name, value):
         """Set or, with an empty value, clear a tmux option that stays with the session."""
@@ -621,7 +635,7 @@ class Deck:
             self.toggle(r["header"])
         elif r and "header" in r and c == "e":
             self.rename_section(r["header"])
-        elif r and "header" in r and isinstance(c, str) and c in "x*mdc":
+        elif r and "header" in r and isinstance(c, str) and c in "x*mdcb":
             self.say("Choose a session first")
         elif c in ("*", "m", "c") and r:
             if not r["win"]:
@@ -651,6 +665,8 @@ class Deck:
                 self.say("No such folder")
             else:
                 self.new(cwd)
+        elif c == "b" and r:
+            self.branch(r)
         elif c == "r":
             self.open_window(claude.command(self.settings, "--resume"), kind="resume")
         elif c == "s":

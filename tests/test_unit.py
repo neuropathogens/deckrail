@@ -98,6 +98,28 @@ class FolderCompletion(unittest.TestCase):
         screen.timeout.assert_called_with(250)
 
 
+class Branching(unittest.TestCase):
+    def branch(self, **row):
+        deck = sidebar.Deck(None)
+        deck.open_window = mock.Mock()
+        deck.branch(dict({"kind": "claude", "sid": "abc", "cwd": os.path.dirname(__file__) or "."}, **row))
+        return deck
+
+    def test_opens_a_forked_copy_in_the_same_folder(self):
+        deck = self.branch()
+        args, kwargs = deck.open_window.call_args
+        self.assertIn("--fork-session", " ".join(args[0]))
+        self.assertIn("abc", " ".join(args[0]))
+        self.assertEqual(kwargs["cwd"], os.path.dirname(__file__) or ".")
+
+    def test_says_why_it_cannot(self):
+        for row, message in (({"kind": "shell"}, "Shells can't be branched"), ({"sid": None}, "No session id yet"),
+                             ({"cwd": None}, "Folder unknown"), ({"cwd": "/no/such/folder"}, "No such folder")):
+            deck = self.branch(**row)
+            deck.open_window.assert_not_called()
+            self.assertEqual(deck.msg, message)
+
+
 class Version(unittest.TestCase):
     def test_parse(self):
         for text, want in (("tmux 3.4", (3, 4)), ("tmux 3.8a", (3, 8)), ("tmux next-3.7", (3, 7)), ("tmux master", None)):
