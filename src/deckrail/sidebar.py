@@ -185,6 +185,7 @@ class Deck:
         self.manual_unread = set()
         self.last = {}          # key -> previous status
         self.waiting_since = {} # key -> monotonic time when its current attention status began
+        self.titled = None      # number of waiting sessions in the terminal title
         self.branch_cache = {}  # cwd -> (time, branch)
         self.procs = claude.Processes()
         self.msg, self.msg_until = "", 0
@@ -249,7 +250,15 @@ class Deck:
         self.unread &= set(self.last)
         self.manual_unread &= set(self.last)
         self.rows = rows
+        self.update_title()
         self.arrange()
+
+    def update_title(self):
+        """Count every session that needs you, even the open one: the terminal may be behind other windows."""
+        count = sum(r["status"] in NEEDS_YOU for r in self.rows)
+        if count != self.titled:
+            self.titled = count
+            tmux.ui("set", "-t", "deck", "set-titles-string", "(%d) deckrail" % count if count else "deckrail")
 
     def git_branch(self, cwd):
         if not isinstance(cwd, str) or not cwd:

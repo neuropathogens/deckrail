@@ -171,8 +171,14 @@ class EndToEnd(unittest.TestCase):
         time.sleep(1.5)  # let the sidebar poll while it is busy
         d.tmux("s", "send-keys", "-t", first, "idle", "Enter")
         d.wait(lambda: "●" in d.sidebar(), "the unread dot")
+
+        def title():
+            return d.tmux("ui", "show", "-v", "-t", "deck", "set-titles-string").strip()
+
+        self.assertEqual(title(), "deckrail")
         d.tmux("s", "send-keys", "-t", first, "waiting", "Enter")
         d.wait(lambda: " ! api" in d.sidebar(), "the needs-you mark")
+        d.wait(lambda: title() == "(1) deckrail", "the count in the terminal title")
 
         d.type("\x1bs")
         d.wait(lambda: d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_active}").strip() == "1", "focus")

@@ -378,6 +378,12 @@ class Rows(unittest.TestCase):
         self.addCleanup(d.cleanup)
         self.path = d.name + "/config.json"
         self.deck = sidebar.Deck(None, Settings(self.path))
+        ui = mock.patch.object(tmux, "ui")  # so that no test changes the title of a deckrail that is open
+        self.ui = ui.start()
+        self.addCleanup(ui.stop)
+
+    def titles(self):
+        return [c.args[-1] for c in self.ui.call_args_list if "set-titles-string" in c.args]
 
     def refresh(self, windows, sessions):
         found = {s["pid"]: dict({"tty": "ttys001", "kind": "interactive", "entrypoint": "cli"}, **s) for s in sessions}
@@ -600,6 +606,22 @@ class Rows(unittest.TestCase):
         for status, unread in (("idle", set()), ("busy", set()), ("idle", {"@2"}), ("busy", set())):
             self.refresh(windows, [{"pid": 1, "status": status}, {"pid": 2, "status": status}])
             self.assertEqual(self.deck.unread, unread)
+
+    def test_title_counts_waiting_sessions_and_changes_only_with_the_count(self):
+        windows = [window("@1", 1, active="1"), window("@2", 2)]
+        for first, second in (("idle", "busy"), ("idle", "idle"), ("waiting", "idle"), ("idle", "blocked"),
+                              ("waiting", "blocked"), ("waiting", "blocked"), ("busy", "idle")):
+            self.refresh(windows, [{"pid": 1, "status": first}, {"pid": 2, "status": second}])
+        self.assertEqual(self.titles(), ["deckrail", "(1) deckrail", "(2) deckrail", "deckrail"])
+
+    def test_title_counts_sessions_in_other_windows(self):
+        self.refresh([window("@1", 1)], [{"pid": 1, "status": "idle"}, {"pid": 9, "status": "waiting"}])
+        self.assertEqual(self.titles(), ["(1) deckrail"])
+
+    def test_title_drops_a_waiting_session_that_closed(self):
+        self.refresh([window("@1", 1), window("@2", 2)], [{"pid": 2, "status": "waiting"}])
+        self.refresh([window("@1", 1)], [])
+        self.assertEqual(self.titles(), ["(1) deckrail", "deckrail"])
 
     def test_notifications_are_opt_in_and_only_for_unseen_changes(self):
         windows = [window("@1", 1, active="1", label="Visible"), window("@2", 2, label="Build")]
@@ -1392,7 +1414,7 @@ class OptionKeys(unittest.TestCase):
             self.assertIsNone(self.deck.ask("Prompt", "keep"))
 
     def test_rename_section_and_folder_prompts_ignore_option_shortcuts(self):
-        with mock.patch.object(claude, "live_sessions", return_value={}), \
+        with mock.patch.object(claude, "live_sessions", return_value={}), mock.patch.object(tmux, "ui"), \
              mock.patch.object(tmux, "sessions", return_value=mock.Mock(
                  stdout=window("@1", 1, active="1", section="Work", label="x"))):
             self.deck.refresh()
@@ -1502,7 +1524,7 @@ class Status(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             deck = sidebar.Deck(None, Settings(d + "/config.json"))
             found = {s["pid"]: dict({"tty": "ttys001", "kind": "interactive", "entrypoint": "cli"}, **s) for s in sessions}
-            with mock.patch.object(claude, "live_sessions", return_value=found), \
+            with mock.patch.object(claude, "live_sessions", return_value=found), mock.patch.object(tmux, "ui"), \
                  mock.patch.object(tmux, "sessions", return_value=mock.Mock(stdout="\n".join(windows))):
                 deck.refresh()
             by_key = {r["key"]: r for r in deck.rows}
