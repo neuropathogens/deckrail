@@ -79,7 +79,9 @@ In the sidebar:
 | `r` | resume an earlier session |
 | `s` | open a shell |
 | `e` / `x` | rename / close |
+| `w` | open the next session waiting for you, or else unread |
 | `u` | mark the selected session unread |
+| `c` | set or clear a session's color or emoji mark |
 | `*` | star, which moves it to the top |
 | `m` | move to a section you name |
 | `J` `K` | move the session or section down / up |
@@ -95,7 +97,7 @@ You can also click a row, section or setting. On macOS, `⌥` has to act as Meta
 
 Press `,` to change the name at the top, theme, width, key hints, Git branch display, and the permissions new sessions start with. Collapsed sections still show sessions that need you.
 
-**Desktop notifications** are off by default. On Linux or macOS, press `,` and turn them on to get an alert when another session starts waiting for you or finishes work. Each change sends one notification with the session name, so consider who can see your desktop. The current session stays quiet. Linux uses `notify-send` when installed, and macOS uses `osascript`.
+**Desktop notifications** are off by default. Press `,` and turn them on to get an alert when another session starts waiting for you or finishes work. Each change sends one notification with the session name, so consider who can see your desktop. The current session stays quiet. Linux uses `notify-send` when installed, and macOS uses `osascript`. Windows uses the PowerShell 5.1 it comes with, so there the notification is from "Windows PowerShell". If you see none, check Settings > System > Notifications.
 
 **New session permissions** sets Claude Code's permission mode for sessions you start or resume from deckrail:
 
@@ -122,6 +124,8 @@ Settings are saved in `~/.config/deckrail/config.json`. You can add your own the
 ## Commands
 
 - `deckrail`: open, or come back to running sessions
+- `deckrail status`: list running sessions with status and name, even when deckrail is closed (missing status shows as `unknown`)
+- `deckrail status --json`: print running sessions as a JSON array of `name` and `status` objects (`[]` when none)
 - `deckrail doctor`: check tmux, Claude Code, settings and the sidebar crash log without starting sessions or changing files
 - `deckrail reload`: restart the layout without touching sessions
 - `deckrail stop`: end every session and quit
@@ -140,6 +144,7 @@ In **Other windows**, Enter focuses a session in macOS Terminal or Konsole.
 Konsole tab selection needs `busctl`. Raising the Konsole window also needs
 X11 and `xdotool`. On Wayland, deckrail can select the tab and asks you to
 switch to the window.
+On Unix, sessions inside an already-running tmux server can also be selected if that server has an attached client in a supported terminal. Deckrail looks in tmux's normal socket directory (including named sockets) and at the inherited tmux socket; it never starts another server or attaches to a detached session.
 
 [Adding your terminal](CONTRIBUTING.md#adding-a-terminal) is a good first contribution.
 

@@ -4,9 +4,11 @@ import io
 import json
 import ntpath
 import os
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -344,8 +346,8 @@ class Sessions(unittest.TestCase):
                 self.assertEqual(claude.Processes().tty({"pid": 1}), want)
 
 
-def window(win, pid, active="0", dead="0", kind="claude", job="", star="", section="", label=""):
-    return sidebar.SEP.join([win, active, str(pid), dead, kind, job, star, section, label])
+def window(win, pid, active="0", dead="0", kind="claude", job="", star="", section="", mark="", label=""):
+    return sidebar.SEP.join([win, active, str(pid), dead, kind, job, star, section, mark, label])
 
 
 class Rows(unittest.TestCase):
@@ -361,6 +363,32 @@ class Rows(unittest.TestCase):
              mock.patch.object(tmux, "sessions", return_value=mock.Mock(stdout="\n".join(windows))):
             self.deck.refresh()
         return [(r["section"], r["name"]) for r in self.deck.rows]
+
+    def press_w(self, cursor):
+        self.deck.cursor = cursor
+        with mock.patch.object(self.deck, "activate") as activate:
+            self.deck.key("w")
+        return [call.args[0]["key"] for call in activate.call_args_list]
+
+    def test_w_cycles_waiting_sessions_before_unread(self):
+        self.refresh([window("@1", 1), window("@2", 2), window("@3", 3)], [])
+        status = next(iter(claude.NEEDS_YOU))
+        self.deck.rows[0]["status"] = status
+        self.deck.rows[2]["status"] = status
+        self.deck.unread = {"@2"}
+        self.assertEqual(self.press_w("@1"), ["@3"])
+        self.assertEqual(self.press_w("@3"), ["@1"])
+
+    def test_w_falls_back_to_unread(self):
+        self.refresh([window("@1", 1), window("@2", 2)], [])
+        self.deck.unread = {"@2"}
+        self.assertEqual(self.press_w("@1"), ["@2"])
+
+    def test_w_says_when_nothing_is_waiting(self):
+        self.refresh([window("@1", 1)], [])
+        self.deck.unread = set()
+        self.assertEqual(self.press_w("@1"), [])
+        self.assertEqual(self.deck.msg, "Nothing is waiting")
 
     def test_search_filters_names_and_enter_opens_match(self):
         self.refresh([window("@1", 1, label="API"), window("@2", 2, label="Web UI")], [])
@@ -439,6 +467,7 @@ class Rows(unittest.TestCase):
         lines = self.help_lines()
         self.assertIn("Esc closes help", lines[0])
         self.assertIn("u mark unread", "\n".join(lines))
+        self.assertIn("c mark", "\n".join(lines))
         self.assertIn("d same", "\n".join(lines))
         self.assertIn("Alt+1-9 switch session" if tmux.WINDOWS else "⌥1-9 switch session", lines)
         self.assertIn("J/K move down/up", lines)
@@ -867,6 +896,242 @@ class Rows(unittest.TestCase):
             new.assert_not_called()
         self.assertEqual(self.deck.msg, "Choose a session first")
 
+    def test_c_sets_emoji_and_color_and_clears_mark(self):
+        self.refresh([window("@1", 1, active="1", label="api")], [])
+        self.deck.cursor = "@1"
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (24, 30)
+        with mock.patch.object(self.deck, "draw"), mock.patch.object(self.deck, "put"):
+            # Emoji mark, ignoring forwarded Option shortcuts while keeping plain input.
+            self.deck.scr.get_wch.side_effect = ["\x1b", "1", "🔥", "\x1b", "n", "\n"]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("c")
+            tm.assert_called_once_with("set", tmux.SCOPE, "-t", "@1", "@mark", "🔥")
+
+            # Named color is normalized to lowercase.
+            self.deck.scr.get_wch.side_effect = [*"Red", "\n"]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("c")
+            tm.assert_called_once_with("set", tmux.SCOPE, "-t", "@1", "@mark", "red")
+
+            # Blank clears the mark.
+            self.deck.scr.get_wch.side_effect = [" ", " ", "\n"]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("c")
+            tm.assert_called_once_with("set", tmux.SCOPE + "u", "-t", "@1", "@mark")
+
+            # Escape cancels without changing the mark.
+            self.deck.scr.get_wch.side_effect = ["x", "\x1b", sidebar.curses.error("no input")]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("c")
+            tm.assert_not_called()
+
+            # Separator string is sanitized before storing.
+            self.deck.scr.get_wch.side_effect = [*"a|#|b", "\n"]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("c")
+            tm.assert_called_once_with("set", tmux.SCOPE, "-t", "@1", "@mark", "a b")
+
+            # Ordinary digits and 'n' still work inside the mark prompt.
+            self.deck.scr.get_wch.side_effect = ["1", "n", "\n"]
+            with mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("c")
+            tm.assert_called_once_with("set", tmux.SCOPE, "-t", "@1", "@mark", "1n")
+
+    def test_c_guards_header_and_external_sessions(self):
+        sessions = [
+            {"pid": 1},
+            {"pid": 2, "kind": "background", "sessionId": "bg-1"},
+            {"pid": 3, "kind": "interactive", "entrypoint": "cli", "tty": "ttys002"},
+        ]
+        self.refresh([window("@1", 1, active="1")], sessions)
+
+        self.deck.cursor = "section:Sessions"
+        with mock.patch.object(tmux, "sessions") as tm:
+            self.deck.key("c")
+        tm.assert_not_called()
+        self.assertEqual(self.deck.msg, "Choose a session first")
+
+        for key in ("p2", "p3"):
+            with self.subTest(key=key):
+                self.deck.cursor = key
+                with mock.patch.object(tmux, "sessions") as tm:
+                    self.deck.key("c")
+                tm.assert_not_called()
+                self.assertEqual(self.deck.msg, "Only sessions opened here")
+
+    def test_mark_persists_after_reopening_sidebar(self):
+        marks = {}
+
+        def fake_sessions(*args):
+            if args[:2] == ("list-windows", "-t"):
+                lines = [
+                    window("@1", 1, active="1", label="api", mark=marks.get("@1", "")),
+                    window("@2", 2, label="web", mark=marks.get("@2", "")),
+                ]
+                return mock.Mock(stdout="\n".join(lines), returncode=0)
+            if args[0] == "set" and args[1] == tmux.SCOPE and args[4] == "@mark":
+                marks[args[3]] = args[5]
+            elif args[0] == "set" and args[1] == tmux.SCOPE + "u" and args[4] == "@mark":
+                marks.pop(args[3], None)
+            return mock.Mock(stdout="", returncode=0)
+
+        with mock.patch.object(claude, "live_sessions", return_value={}), \
+             mock.patch.object(tmux, "sessions", side_effect=fake_sessions):
+            self.deck.refresh()
+            self.deck.scr = mock.Mock()
+            self.deck.scr.getmaxyx.return_value = (24, 30)
+            with mock.patch.object(self.deck, "draw"), mock.patch.object(self.deck, "put"):
+                self.deck.cursor = "@1"
+                self.deck.scr.get_wch.side_effect = ["🔥", "\n"]
+                self.deck.key("c")
+                self.deck.cursor = "@2"
+                self.deck.scr.get_wch.side_effect = [*"blue", "\n"]
+                self.deck.key("c")
+
+            # Reopen sidebar with a fresh Deck instance.
+            reopened = sidebar.Deck(None, Settings(self.path))
+            reopened.refresh()
+            by_key = {r["key"]: r for r in reopened.rows}
+            self.assertEqual(by_key["@1"]["mark"], "🔥")
+            self.assertEqual(by_key["@2"]["mark"], "blue")
+
+    def test_mark_alignment_at_width_30_with_emoji_color_and_no_mark(self):
+        # Without any marks, full 23-column name room stays at x=3.
+        self.refresh([window("@1", 1, label="api"), window("@2", 2, label="web")], [])
+        unmarked = self.session_lines(width=30)
+        self.assertEqual(unmarked["@1"][3], "api".ljust(23))
+        self.assertEqual(unmarked["@1"][26], " 1 ")
+
+        # With marks, every row reserves a 3-cell mark column at x=3 and aligns names at x=6.
+        self.refresh([
+            window("@1", 1, label="api", mark="🔥"),
+            window("@2", 2, label="web", mark="red"),
+            window("@3", 3, label="ops", mark=""),
+        ], [])
+        rows = self.session_lines(width=30)
+        self.assertEqual(rows["@1"][3], "🔥 ")
+        self.assertEqual(rows["@2"][3], "●  ")
+        self.assertEqual(rows["@3"][3], "   ")
+        for key, label, num in (("@1", "api", " 1 "), ("@2", "web", " 2 "), ("@3", "ops", " 3 ")):
+            with self.subTest(key=key):
+                self.assertEqual(sidebar.width(rows[key][3]), 3)
+                self.assertEqual(rows[key][6], label.ljust(20))
+                self.assertEqual(sidebar.width(rows[key][6]), 20)
+                self.assertEqual(rows[key][26], num)
+
+    def test_overwide_and_variation_selector_marks_keep_alignment(self):
+        self.refresh([
+            window("@1", 1, label="multi", mark="🔥🚀"),
+            window("@2", 2, label="keycap", mark="1️⃣"),
+            window("@3", 3, label="heart", mark="\u2764\ufe0f"),
+        ], [])
+        rows = self.session_lines(width=30)
+        self.assertEqual(rows["@1"][3], "…  ")
+        self.assertEqual(rows["@2"][3], "1… ")
+        self.assertEqual(rows["@3"][3], "\u2764\ufe0f ")
+        for key in ("@1", "@2", "@3"):
+            with self.subTest(key=key):
+                self.assertEqual(sidebar.width(rows[key][3]), 3)
+                self.assertEqual(sidebar.width(rows[key][6]), 20)
+                self.assertIn(key[1], rows[key][26])
+
+    def test_mark_with_waiting_timer_at_width_30(self):
+        windows = [
+            window("@1", 1, label="長いproject name", mark="🚀"),
+            window("@2", 2, label="plain"),
+        ]
+        sessions = [{"pid": 1, "status": "waiting"}]
+        with mock.patch.object(sidebar.time, "monotonic") as clock:
+            clock.return_value = 100
+            self.refresh(windows, sessions)
+            clock.return_value = 400
+            rows = self.session_lines(width=30)
+        self.assertEqual(rows["@1"][0], " ! ")
+        self.assertEqual(rows["@1"][3], "🚀 ")
+        self.assertEqual(sidebar.width(rows["@1"][6]), 20)
+        self.assertTrue(rows["@1"][6].startswith("長いproject"))
+        self.assertTrue(rows["@1"][6].endswith(" 5m"))
+        self.assertEqual(rows["@1"][26], " 1 ")
+        self.assertEqual(rows["@2"][3], "   ")
+        self.assertEqual(rows["@2"][6], "plain".ljust(20))
+
+    def test_mark_gutter_hidden_on_undersized_sidebar(self):
+        self.refresh([window("@1", 1, label="alpha", mark="🔥")], [])
+        rows = self.session_lines(width=11)
+        self.assertTrue(rows["@1"][3].startswith("alp"))
+
+    def test_mark_color_pairs_respect_color_pairs_limit(self):
+        # 256-color terminal with enough COLOR_PAIRS initializes pairs 8..15.
+        self.deck.scr = mock.Mock()
+        with mock.patch.object(sidebar.curses, "COLORS", 256, create=True), \
+             mock.patch.object(sidebar.curses, "COLOR_PAIRS", 256, create=True), \
+             mock.patch.object(sidebar.curses, "init_pair") as init_pair:
+            self.deck.paint()
+        calls = {c.args[0]: c.args[1:] for c in init_pair.call_args_list}
+        for pair_id in range(8, 8 + len(sidebar.MARK_COLORS)):
+            self.assertIn(pair_id, calls)
+        self.assertEqual(calls[8][0], sidebar.MARK_COLORS["red"][0])
+        self.assertEqual(self.deck.mark_display("red"), ("●", 8))
+
+        # 8-color terminal with enough COLOR_PAIRS uses ANSI fallback foregrounds and -1 background.
+        with mock.patch.object(sidebar.curses, "COLORS", 8, create=True), \
+             mock.patch.object(sidebar.curses, "COLOR_PAIRS", 64, create=True), \
+             mock.patch.object(sidebar.curses, "init_pair") as init_pair:
+            self.deck.paint()
+        calls = {c.args[0]: c.args[1:] for c in init_pair.call_args_list}
+        self.assertEqual(calls[8], (sidebar.MARK_COLORS["red"][1], -1))
+
+        # Insufficient COLOR_PAIRS skips out-of-range pairs and falls back safely.
+        for limit in (8, 12):
+            with self.subTest(limit=limit), \
+                 mock.patch.object(sidebar.curses, "COLORS", 256, create=True), \
+                 mock.patch.object(sidebar.curses, "COLOR_PAIRS", limit, create=True), \
+                 mock.patch.object(sidebar.curses, "init_pair") as init_pair:
+                self.deck.paint()
+                for c in init_pair.call_args_list:
+                    self.assertLess(c.args[0], limit)
+                glyph, pair = self.deck.mark_display("red")
+                self.assertEqual(glyph, "●")
+                if pair is not None:
+                    self.assertLess(pair, limit)
+        with mock.patch.object(sidebar.curses, "COLORS", 256, create=True), \
+             mock.patch.object(sidebar.curses, "COLOR_PAIRS", 8, create=True), \
+             mock.patch.object(sidebar.curses, "init_pair"):
+            self.deck.paint()
+            self.assertEqual(self.deck.mark_display("red"), ("●", None))
+
+    def test_mark_swatch_uses_color_pair_only_when_not_highlighted(self):
+        self.refresh([
+            window("@1", 1, active="0", label="idle", mark="red"),
+            window("@2", 2, active="1", label="curr", mark="red"),
+            window("@3", 3, active="0", label="sel", mark="red"),
+        ], [])
+        self.deck.focused = True
+        self.deck.cursor = "@3"
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (24, 30)
+        with mock.patch.object(sidebar.curses, "COLORS", 256, create=True), \
+             mock.patch.object(sidebar.curses, "COLOR_PAIRS", 256, create=True), \
+             mock.patch.object(sidebar.curses, "init_pair"), \
+             mock.patch.object(sidebar.curses, "color_pair", side_effect=lambda n: n << 8):
+            self.deck.paint()
+            self.deck.draw()
+        attrs = {}
+        for call in self.deck.scr.addstr.call_args_list:
+            y, x, text, attr = call.args
+            row = self.deck.hit.get(y)
+            if isinstance(row, dict) and x == 3:
+                attrs[row["key"]] = attr
+        self.assertEqual(attrs["@1"], 8 << 8)
+        self.assertEqual(attrs["@2"], (5 << 8) | sidebar.curses.A_BOLD)
+        self.assertEqual(attrs["@3"], sidebar.curses.A_REVERSE)
+
+    def test_label_with_separator_keeps_name_and_mark(self):
+        self.refresh([window("@1", 1, mark="🔥", label="a|#|b")], [])
+        self.assertEqual(self.deck.rows[0]["name"], "a|#|b")
+        self.assertEqual(self.deck.rows[0]["mark"], "🔥")
+
 
     def visible(self):
         return [i.get("header") or i["name"] for i in self.deck.nav]
@@ -925,8 +1190,58 @@ class Notifications(unittest.TestCase):
                     with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError):
                         worker.call_args.kwargs["target"](*args)
 
+    def toast(self, name, **run):
+        """Notify as on Windows. Returns the command for PowerShell, which is mocked, and its options."""
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.dict(os.environ, SystemRoot=r"D:\Windows"), \
+                mock.patch("threading.Thread") as worker, mock.patch.object(subprocess, "run", **run) as started:
+            sidebar.notify(name, True)
+            worker.return_value.start.assert_called_once_with()
+            started.assert_not_called()  # that is up to the thread, so the sidebar never waits for it
+            worker.call_args.kwargs["target"](*worker.call_args.kwargs["args"])
+        started.assert_called_once()
+        return started.call_args[0][0], started.call_args[1]
+
+    def test_windows_setting_is_there(self):
+        self.assertIn(("notifications", "Desktop notifications"), sidebar.SETTINGS)
+
+    def test_windows_gets_the_name_only_through_the_environment(self):
+        name = '"two" \'words\' $(calc) `calc` %PATH% <b>&amp;]]> ; calc\n-File x.ps1 \u65e5\U0001f680' + "x" * 500
+        command, options = self.toast(name)
+        self.assertEqual(command, [r"D:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                                   "-NoProfile", "-NonInteractive", "-Command", windows.TOAST])
+        self.assertEqual(options["env"]["DECKRAIL_TITLE"], "deckrail")
+        self.assertEqual(options["env"]["DECKRAIL_TEXT"], "Waiting for you: " + name)
+        self.assertEqual(options["creationflags"], 0x08000000)  # CREATE_NO_WINDOW
+        self.assertEqual({options[s] for s in ("stdin", "stdout", "stderr")}, {subprocess.DEVNULL})
+        self.assertEqual(options["timeout"], 10)
+
+    def test_windows_drops_characters_that_xml_does_not_allow(self):
+        _, options = self.toast("a\0b\x1b[31mc\x07\ud83d\uffff\td\n\U0001f680")
+        self.assertEqual(options["env"]["DECKRAIL_TEXT"], "Waiting for you: ab[31mc\td\n\U0001f680")
+
+    def test_windows_ignores_a_missing_or_hanging_powershell(self):
+        for error in FileNotFoundError(), PermissionError(), subprocess.TimeoutExpired("powershell.exe", 10):
+            with self.subTest(error=error):
+                self.toast("Build", side_effect=error)
+                self.assertFalse(windows.one_toast.locked())
+
+    def test_windows_starts_one_powershell_at_a_time(self):
+        running, most = [], []
+        def run(*args, **options):
+            running.append(1)
+            most.append(len(running))
+            time.sleep(0.02)
+            running.pop()
+        with mock.patch.object(subprocess, "run", run):
+            threads = [threading.Thread(target=windows.toast, args=("deckrail", str(n))) for n in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(most, [1, 1, 1])
+
     def test_no_helper_on_unsupported_platforms(self):
-        with mock.patch.object(sys, "platform", "win32"), mock.patch("threading.Thread") as worker:
+        with mock.patch.object(sys, "platform", "freebsd14"), mock.patch("threading.Thread") as worker:
             sidebar.notify("Build", False)
             worker.assert_not_called()
 
@@ -1093,11 +1408,146 @@ class OptionKeys(unittest.TestCase):
                 new.assert_called_once_with(target)
 
 
+class Status(unittest.TestCase):
+    def run_status(self, windows, sessions, as_json=False, returncode=0, stderr=""):
+        found = {s["pid"]: dict({"tty": "ttys001", "kind": "interactive", "entrypoint": "cli"}, **s) for s in sessions}
+        out = io.StringIO()
+        args = ["status", "--json"] if as_json else ["status"]
+        with contextlib.redirect_stdout(out), \
+             mock.patch.object(tmux, "problem", return_value=None), \
+             mock.patch.object(claude, "live_sessions", return_value=found), \
+             mock.patch.object(tmux, "sessions", return_value=mock.Mock(
+                 stdout="\n".join(windows), stderr=stderr, returncode=returncode)) as tm, \
+             mock.patch.object(tmux, "ui", side_effect=AssertionError("status must not touch ui tmux server")), \
+             mock.patch.object(cli, "Settings", side_effect=AssertionError("status must not construct Settings")), \
+             mock.patch.object(cli, "start", side_effect=AssertionError("status must not start sessions")), \
+             mock.patch.object(sidebar, "notify", side_effect=AssertionError("status must not notify")):
+            code = cli.main(args)
+        self.assertEqual(code, 0)
+        tm.assert_called_once_with("list-windows", "-t", "main", "-F", claude.WINDOW_FORMAT)
+        return out.getvalue()
+
+    def test_empty_and_missing_server(self):
+        self.assertEqual(self.run_status([], [], returncode=1, stderr="no server running"), "")
+        self.assertEqual(json.loads(self.run_status([], [], as_json=True, returncode=1, stderr="no server running")), [])
+
+    def test_text_json_parity_labels_fallbacks_and_exclusions(self):
+        windows = [
+            window("@1", 10, label="Custom API"),
+            window("@2", 20, kind="shell"),
+            window("@3", 30, dead="1", label="Crashed"),
+            window("@4", 40, kind="claude"),           # unmatched new placeholder
+            window("@5", 50, kind="resume"),           # unmatched resume placeholder
+            window("@6", 60, kind="resume"),           # matched resumed session
+            window("@7", 77, job="abcdefgh", label="Attached job"),
+            window("@8", 80),                          # matched session with no name/status
+        ]
+        sessions = [
+            {"pid": 10, "name": "api", "status": "busy"},
+            {"pid": 20, "name": "ignored-shell", "status": "idle"},
+            {"pid": 30, "name": "ignored-dead", "status": "busy"},
+            {"pid": 60, "status": "waiting"},          # missing name -> Resume a session
+            {"pid": 70, "name": "bg-job", "kind": "background", "sessionId": "abcdefgh-1", "status": "idle"},
+            {"pid": 80},                               # missing name & status -> New session / unknown
+            {"pid": 90, "name": "bg-extra", "kind": "background", "sessionId": "12345678-9",
+             "status": "blocked", "startedAt": 1},
+            {"pid": 91, "name": "other-cli", "status": "idle", "startedAt": 2},
+            {"pid": 92, "name": "non-cli", "entrypoint": "ide", "status": "busy", "startedAt": 3},
+            {"pid": 93, "name": "no-tty", "tty": "", "status": "busy", "startedAt": 4},
+            {"pid": 94, "startedAt": 5},              # external missing name & status
+        ]
+        expected = [
+            {"name": "Custom API", "status": "busy"},
+            {"name": "Resume a session", "status": "waiting"},
+            {"name": "Attached job", "status": "idle"},
+            {"name": "New session", "status": "unknown"},
+            {"name": "bg-extra", "status": "blocked"},
+            {"name": "other-cli", "status": "idle"},
+            {"name": "Unnamed session", "status": "unknown"},
+        ]
+        parsed = json.loads(self.run_status(windows, sessions, as_json=True))
+        self.assertEqual(parsed, expected)
+        for item in parsed:
+            self.assertEqual(set(item.keys()), {"name", "status"})
+
+        text_lines = self.run_status(windows, sessions, as_json=False).splitlines()
+        self.assertEqual(len(text_lines), len(expected))
+        for line, item in zip(text_lines, expected):
+            got_status, got_name = line.split(None, 1)
+            self.assertEqual((got_status, got_name), (item["status"], item["name"]))
+
+        # Sidebar still receives shells, dead panes, and unmatched placeholders.
+        with tempfile.TemporaryDirectory() as d:
+            deck = sidebar.Deck(None, Settings(d + "/config.json"))
+            found = {s["pid"]: dict({"tty": "ttys001", "kind": "interactive", "entrypoint": "cli"}, **s) for s in sessions}
+            with mock.patch.object(claude, "live_sessions", return_value=found), \
+                 mock.patch.object(tmux, "sessions", return_value=mock.Mock(stdout="\n".join(windows))):
+                deck.refresh()
+            by_key = {r["key"]: r for r in deck.rows}
+            self.assertEqual(by_key["@2"]["section"], "Shells")
+            self.assertEqual(by_key["@3"]["status"], "exited")
+            self.assertEqual(by_key["@4"]["name"], "New session")
+            self.assertEqual(by_key["@5"]["name"], "Resume a session")
+
+    def test_windows_descendant_matching(self):
+        parent = {200: 100, 300: 200}
+        with mock.patch.object(claude, "WINDOWS", True), \
+             mock.patch.object(windows, "parents", return_value=parent):
+            parsed = json.loads(self.run_status(
+                [window("@1", 100, label="Win child")],
+                [{"pid": 300, "name": "claude-win", "status": "busy"}],
+                as_json=True))
+        self.assertEqual(parsed, [{"name": "Win child", "status": "busy"}])
+
+    def test_unicode_and_control_character_handling(self):
+        raw_name = "日本語\x1b[31m\n🚀\x07"
+        raw_status = "bu\rsy\x00"
+        windows = [window("@1", 1)]
+        sessions = [{"pid": 1, "name": raw_name, "status": raw_status}]
+        parsed = json.loads(self.run_status(windows, sessions, as_json=True))
+        self.assertEqual(parsed, [{"name": raw_name, "status": raw_status}])
+
+        text = self.run_status(windows, sessions, as_json=False)
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn("\x1b", lines[0])
+        self.assertNotIn("\x07", lines[0])
+        self.assertNotIn("\x00", lines[0])
+        self.assertIn("日本語", lines[0])
+        self.assertIn("🚀", lines[0])
+        self.assertTrue(lines[0].startswith("busy"))
+
+    def test_reconfigures_non_utf8_stdout(self):
+        fake_stdout = mock.Mock(encoding="cp1252")
+        with mock.patch.object(sys, "stdout", fake_stdout), \
+             mock.patch.object(claude, "discover", return_value=([], [])):
+            self.assertEqual(cli.status(as_json=True), 0)
+        fake_stdout.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
+
+    def test_status_does_not_import_sidebar_or_curses(self):
+        env = dict(os.environ, PYTHONPATH=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+        code = (
+            "import json, sys\n"
+            "from unittest import mock\n"
+            "from deckrail import claude, cli, tmux\n"
+            "with mock.patch.object(tmux, 'problem', return_value=None), "
+            "mock.patch.object(claude, 'discover', return_value=([], [])):\n"
+            "    assert cli.main(['status', '--json']) == 0\n"
+            "assert 'deckrail.sidebar' not in sys.modules\n"
+            "assert 'curses' not in sys.modules\n"
+            "assert 'deckrail.wincurses' not in sys.modules\n"
+        )
+        result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class Focus(unittest.TestCase):
     def test_first_terminal_that_answers_wins(self):
-        with mock.patch.object(terminals, "TERMINALS", [lambda t: False, lambda t: t == "/dev/x"]):
+        with mock.patch.object(terminals, "TERMINALS", [lambda t: False, lambda t: t == "/dev/x"]), \
+             mock.patch.object(terminals, "external_sockets", return_value=[]):
             self.assertIs(terminals.focus("/dev/x"), terminals.FocusResult.WINDOW_FOCUSED)
             self.assertIs(terminals.focus("/dev/y"), terminals.FocusResult.NOT_FOUND)
+
 
 
     def konsole_run(self, *args):
@@ -1160,6 +1610,77 @@ class Focus(unittest.TestCase):
              mock.patch.object(terminals, "_process_tty", return_value="/dev/pts/1"):
             self.assertIs(terminals.konsole("/dev/pts/2"), terminals.FocusResult.NOT_FOUND)
         self.assertFalse(any("setCurrentSession" in call.args for call in run.call_args_list))
+
+
+    @unittest.skipIf(tmux.WINDOWS, "Unix socket discovery only")
+    def test_external_sockets_ignore_own_servers_and_non_sockets(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = os.path.join(root, "tmux-%d" % os.getuid())
+            os.mkdir(directory)
+            outside = os.path.join(root, "custom")
+            for path in [os.path.join(directory, name) for name in
+                         ("default", "other", "test-ui", "test-s")] + [outside]:
+                with open(path, "w"):
+                    pass
+            with open(os.path.join(directory, "regular"), "w"):
+                pass
+            os.symlink(os.path.join(directory, "test-ui"), os.path.join(directory, "alias"))
+            os.symlink(os.path.join(directory, "other"), os.path.join(directory, "duplicate"))
+            def fake_stat(path):
+                mode = stat.S_IFREG if os.path.basename(path) == "regular" else stat.S_IFSOCK
+                return mock.Mock(st_mode=mode, st_uid=os.getuid())
+
+            with mock.patch.object(terminals.os, "stat", side_effect=fake_stat), \
+                 mock.patch.object(terminals, "SOCKET", "test"), \
+                 mock.patch.dict(os.environ, {"TMUX_TMPDIR": root, "TMUX": outside + ",42,0"}):
+                self.assertEqual(set(terminals.external_sockets()),
+                                 {os.path.realpath(p) for p in
+                                  (os.path.join(directory, "default"),
+                                   os.path.join(directory, "other"), outside)})
+
+    def test_focus_selects_pane_then_attached_client(self):
+        def result(*args):
+            self.assertEqual(args[:4], ("tmux", "-N", "-S", "/tmp/fixture"))
+            output = {
+                "list-panes": "/dev/other\t$1\t@2\t%3\n/dev/want\t$5\t@6\t%7\n",
+                "list-clients": "/dev/unavailable\n/dev/terminal\n",
+            }.get(args[4], "")
+            return subprocess.CompletedProcess(args, 0, output, "")
+
+        terminal = mock.Mock(side_effect=lambda tty: tty == "/dev/terminal")
+        with mock.patch.object(terminals, "external_sockets", return_value=["/tmp/fixture"]), \
+             mock.patch.object(terminals, "run", side_effect=result) as run, \
+             mock.patch.object(terminals, "TERMINALS", [terminal]):
+            self.assertIs(terminals.focus("/dev/want"), terminals.FocusResult.WINDOW_FOCUSED)
+        self.assertEqual([call.args[4:] for call in run.call_args_list], [
+            ("list-panes", "-a", "-F", "#{pane_tty}\t#{session_id}\t#{window_id}\t#{pane_id}"),
+            ("list-clients", "-t", "$5", "-F", "#{client_tty}"),
+            ("select-window", "-t", "$5:@6"),
+            ("select-pane", "-t", "%7"),
+        ])
+        self.assertEqual(terminal.call_args_list, [
+            mock.call("/dev/want"), mock.call("/dev/unavailable"), mock.call("/dev/terminal")])
+
+    def test_detached_or_unreachable_server_does_not_select_or_start(self):
+        for code in (0, 1):
+            with self.subTest(code=code):
+                def result(*args):
+                    self.assertEqual(args[:4], ("tmux", "-N", "-S", "/tmp/fixture"))
+                    if args[4] == "list-panes":
+                        return subprocess.CompletedProcess(args, code, "/dev/want\t$5\t@6\t%7\n", "")
+                    self.assertEqual(args[4], "list-clients")
+                    return subprocess.CompletedProcess(args, 0, "", "")
+
+                with mock.patch.object(terminals, "external_sockets", return_value=["/tmp/fixture"]), \
+                     mock.patch.object(terminals, "run", side_effect=result) as run, \
+                     mock.patch.object(terminals, "TERMINALS", [lambda tty: False]):
+                    self.assertIs(terminals.focus("/dev/want"), terminals.FocusResult.NOT_FOUND)
+                self.assertEqual(run.call_count, 1 if code else 2)
+
+    def test_direct_focus_does_not_discover_tmux_sockets(self):
+        with mock.patch.object(terminals, "TERMINALS", [lambda tty: True]), \
+             mock.patch.object(terminals, "external_sockets", side_effect=AssertionError):
+            self.assertIs(terminals.focus("/dev/direct"), terminals.FocusResult.WINDOW_FOCUSED)
 
 
 if __name__ == "__main__":

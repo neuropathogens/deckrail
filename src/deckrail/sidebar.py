@@ -7,7 +7,7 @@ import threading
 import time
 import unicodedata
 
-from deckrail import claude, terminals, tmux
+from deckrail import claude, terminals, tmux, windows
 from deckrail.claude import NEEDS_YOU, WORKING
 from deckrail.settings import PERMISSIONS, WIDTHS, Settings
 
@@ -16,10 +16,20 @@ if tmux.WINDOWS:
 else:
     import curses
 
-SEP = "|#|"
+SEP = claude.SEP
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SHORTCUTS = "123456789n"
 ESCAPE_TIMEOUT = 25
+MARK_COLORS = {
+    "red": (196, 1),
+    "orange": (208, 3),
+    "yellow": (220, 3),
+    "green": (77, 2),
+    "cyan": (44, 6),
+    "blue": (39, 4),
+    "purple": (141, 5),
+    "pink": (212, 5),
+}
 STARRED = "Starred"
 BUILT_IN = ["Sessions", "Shells", "Background", "Other windows"]
 HINTS = ["\u23251-9 switch  \u2325n new", "\u2325s sidebar", "\u2191\u2193 \u23ce open  e rename  / find", "n new  f folder  r resume",
@@ -29,9 +39,9 @@ HELP = [
         "⌥1-9 switch session", "⌥n   new session", "⌥s   toggle focus",
     ]),
     ("Sidebar", [
-        "↑/k ↓/j  select", "Enter    open/toggle", "Space toggle section",
+        "↑/k ↓/j select  w next", "Enter    open/toggle", "Space toggle section",
         "1-9 switch session", "n new  d same  f pick", "r resume   s shell",
-        "e rename   x close", "* star  u mark unread", "m move to section",
+        "e rename   x close", "* star  u mark unread", "m section  c mark",
         "J/K move down/up", "Esc/Tab/→ to session", ", settings   / search",
         "q quit (keep sessions)",
     ]),
@@ -45,21 +55,24 @@ if tmux.WINDOWS:
     HELP = [(title, [t.replace("⌥", "Alt+") for t in lines]) for title, lines in HELP]
 SETTINGS = [("title", "Name"), ("theme", "Theme"), ("permissions", "New session permissions"),
             ("width", "Width"), ("hints", "Key hints"), ("branch", "Git branch")]
-if sys.platform in ("darwin", "linux"):
+if sys.platform in ("darwin", "linux", "win32"):
     SETTINGS.append(("notifications", "Desktop notifications"))
 
 
 def notify(name, waiting):
     """Keep names out of the script and slow or missing helpers out of the refresh loop."""
     text = ("Waiting for you: " if waiting else "Finished: ") + name.replace("\0", "")
+    helper = tmux.run
     if sys.platform == "darwin":
         script = 'on run argv\ndisplay notification (item 1 of argv) with title "deckrail"\nend run'
         command = ("osascript", "-e", script, text)
     elif sys.platform == "linux":
         command = ("notify-send", "--", "deckrail", html.escape(text, quote=False))
+    elif sys.platform == "win32":
+        helper, command = windows.toast, ("deckrail", text)
     else:
         return
-    threading.Thread(target=tmux.run, args=command, daemon=True).start()
+    threading.Thread(target=helper, args=command, daemon=True).start()
 
 
 def shortcut_key(c):
@@ -182,43 +195,35 @@ class Deck:
         self.searching = False
         self.layout = ""        # the window's width and number of panes
         self.reveal = False     # scroll to the cursor on the next draw
+        self.mark_pairs = {}    # color name -> curses color pair id
 
     # ---- data -------------------------------------------------------------
     def refresh(self):
-        found = claude.live_sessions(self.procs)
-        fmt = SEP.join(["#{window_id}", "#{window_active}", "#{pane_pid}", "#{pane_dead}",
-                        "#{@kind}", "#{@job}", "#{@star}", "#{@section}", "#{@label}"])
-        rows, jobs = [], set()
-        for line in tmux.sessions("list-windows", "-t", "main", "-F", fmt).stdout.splitlines():
-            p = line.split(SEP, 8)
-            if len(p) != 9:
-                continue
-            win, active, pid, dead, kind, job, star, section, label = p
-            s = found.pop(claude.in_pane(int(pid), found), None) if pid.isdigit() else None
-            if job:
-                jobs.add(job)
-                s = next((x for x in found.values() if x.get("sessionId", "").startswith(job)), None)
-            default = {"shell": "shell", "resume": "Resume a session"}.get(kind, "New session")
+        attached, extra = claude.discover(self.procs)
+        rows = []
+        for w in attached:
+            s = w["session"]
             row = dict(
-                key=win, win=win, kind=kind, star=star == "1", custom=section,
-                section=STARRED if star == "1" else section or ("Shells" if kind == "shell" else "Sessions"),
-                name=label or (s or {}).get("name") or default,
-                status="exited" if dead == "1" else (s or {}).get("status", ""), active=active == "1",
+                key=w["win"], win=w["win"], kind=w["kind"], star=w["star"], custom=w["custom"],
+                section=STARRED if w["star"] else w["custom"] or ("Shells" if w["kind"] == "shell" else "Sessions"),
+                name=w["name"], mark=w["mark"],
+                status="exited" if w["dead"] else (s or {}).get("status", ""), active=w["active"],
                 cwd=(s or {}).get("cwd"))
             if self.settings["branch"] and s:
                 row["branch"] = self.git_branch(s.get("cwd"))
             rows.append(row)
-        for s in sorted(found.values(), key=lambda s: s.get("startedAt", 0)):
-            job = s.get("sessionId", "")[:8]
-            row = dict(key="p%d" % s["pid"], win=None, name=s.get("name") or "Unnamed session",
-                       status=s.get("status", ""), active=False, cwd=s.get("cwd"))
+        for e in extra:
+            s = e["session"]
+            row = dict(key="p%d" % s["pid"], win=None, name=e["name"], mark="",
+                       status=s.get("status", ""), active=False, cwd=s.get("cwd"),
+                       section=e["section"])
             if self.settings["branch"]:
                 row["branch"] = self.git_branch(s.get("cwd"))
-            if s.get("kind") == "interactive":
-                if s.get("entrypoint") == "cli" and s["tty"]:
-                    rows.append(dict(row, section="Other windows", tty=s["tty"]))
-            elif job not in jobs:
-                rows.append(dict(row, section="Background", job=job))
+            if "tty" in e:
+                row["tty"] = e["tty"]
+            else:
+                row["job"] = e["job"]
+            rows.append(row)
         self.sections = ordered(list(dict.fromkeys(r["section"] for r in rows)), self.settings["sections"])
         rows.sort(key=lambda r: self.sections.index(r["section"]))
 
@@ -315,6 +320,24 @@ class Deck:
 
     def star(self, r):
         self.option(r, "@star", "" if r["star"] else "1")
+
+    def mark_display(self, mark):
+        """Return (glyph, color_pair_id) for a session mark."""
+        if not mark:
+            return "", None
+        name = mark.lower()
+        if name in MARK_COLORS:
+            return "●", self.mark_pairs.get(name)
+        return mark, None
+
+    def set_mark(self, r):
+        value = self.ask("Mark (blank = none)", r["mark"])
+        if value is None:
+            return
+        value = value.replace(SEP, " ").strip()
+        if value.lower() in MARK_COLORS:
+            value = value.lower()
+        self.option(r, "@mark", value)
 
     def move_to_section(self, r):
         name = self.ask("Section (blank = none)", r["custom"])
@@ -494,6 +517,19 @@ class Deck:
         finally:
             self.scr.timeout(250)
 
+    def next_waiting(self):
+        """Open the next session that is waiting, or else the next unread one."""
+        # Start after the selected row and wrap around, so repeated presses move on.
+        i = next((n for n, r in enumerate(self.nav) if r["key"] == self.cursor), -1)
+        order = self.nav[i + 1:] + self.nav[:i + 1]
+        rows = [r for r in order if "header" not in r]
+        found = (next((r for r in rows if r["status"] in NEEDS_YOU), None)
+                 or next((r for r in rows if r["key"] in self.unread), None))
+        if found:
+            self.activate(found)
+        else:
+            self.say("Nothing is waiting")
+
     def current(self):
         return next((r for r in self.nav if r["key"] == self.cursor), None)
 
@@ -569,6 +605,8 @@ class Deck:
             self.reveal = True
         elif c == ",":
             self.editing = 0
+        elif c == "w":
+            self.next_waiting()
         elif c == "u" and r and "header" not in r:
             self.unread.add(r["key"])
             self.manual_unread.add(r["key"])
@@ -577,12 +615,17 @@ class Deck:
             self.toggle(r["header"])
         elif r and "header" in r and c == "e":
             self.rename_section(r["header"])
-        elif r and "header" in r and isinstance(c, str) and c in "x*md":
+        elif r and "header" in r and isinstance(c, str) and c in "x*mdc":
             self.say("Choose a session first")
-        elif c in ("*", "m") and r:
+        elif c in ("*", "m", "c") and r:
             if not r["win"]:
                 return self.say("Only sessions opened here")
-            self.star(r) if c == "*" else self.move_to_section(r)
+            if c == "*":
+                self.star(r)
+            elif c == "m":
+                self.move_to_section(r)
+            else:
+                self.set_mark(r)
         elif c in ("\n", "\r", curses.KEY_ENTER) and r:
             self.activate(r)
         elif isinstance(c, str) and c in "123456789" and int(c) <= len(self.rows):
@@ -715,6 +758,7 @@ class Deck:
         if new not in lines:
             lines += [(None, ""), new]
         help_rows = HINTS if h > 24 and self.settings["hints"] else []
+        has_marks = w - 7 > 5 and any(r.get("mark") for r in self.rows)
         room = max(1, h - 2 - len(help_rows) - 1)
         limit = max(0, len(lines) - room)
         self.top = min(self.top, limit)
@@ -749,14 +793,22 @@ class Deck:
                 attr = sa = curses.A_REVERSE
             num = str(val + 1) if val < 9 else " "
             self.put(y, 0, " " + sym + " ", sa)
+            name_x = 3
             name_room = w - 7
+            if has_marks:
+                glyph, pair = self.mark_display(item.get("mark", ""))
+                mark_attr = (self.c(pair) if pair is not None and not item["active"] and attr != curses.A_REVERSE
+                             else attr)
+                self.put(y, 3, fit(glyph, 2) + " ", mark_attr)
+                name_x = 6
+                name_room -= 3
             since = self.waiting_since.get(item["key"])
             elapsed = short_duration(time.monotonic() - since) if since is not None else ""
             if elapsed and name_room > len(elapsed) + 2:
                 name = fit(item["name"], name_room - len(elapsed) - 1) + " " + elapsed
             else:
                 name = fit(item["name"], name_room)
-            self.put(y, 3, name, attr)
+            self.put(y, name_x, name, attr)
             self.put(y, w - 4, " " + num + " ", attr if item["active"] or attr == curses.A_REVERSE else self.c(1))
         base = h - len(help_rows)
         if time.time() < self.msg_until:
@@ -775,6 +827,17 @@ class Deck:
             if name:
                 curses.init_pair(n, t[name], back)
         curses.init_pair(5, t["selected_text"], t["selected_background"])
+        pair_limit = getattr(curses, "COLOR_PAIRS", 0)
+        self.mark_pairs = {}
+        for pair_id, (name, (fg256, fg8)) in enumerate(MARK_COLORS.items(), 8):
+            if pair_id >= pair_limit:
+                break
+            fg = fg8 if curses.COLORS < 256 else fg256
+            try:
+                curses.init_pair(pair_id, fg, back)
+            except curses.error:
+                break
+            self.mark_pairs[name] = pair_id
         self.scr.bkgd(" ", self.c(6) if back != -1 else 0)
 
     def loop(self):

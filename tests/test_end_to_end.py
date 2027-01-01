@@ -1,4 +1,5 @@
 """Drives the real program in a pseudo-terminal, with a stand-in for Claude Code."""
+import json
 import os
 import shutil
 import struct
@@ -178,11 +179,26 @@ class EndToEnd(unittest.TestCase):
         d.type("s")
         d.wait(lambda: "Shells" in d.sidebar(), "a shell")
 
+        st_json = d.cli("status", "--json")
+        self.assertEqual(st_json.returncode, 0, st_json.stderr)
+        open_items = json.loads(st_json.stdout)
+        self.assertEqual(len(open_items), 2)
+        self.assertEqual(sorted(item["status"] for item in open_items), ["idle", "waiting"])
+        self.assertTrue(all(set(item.keys()) == {"name", "status"} for item in open_items))
+        st_text = d.cli("status")
+        self.assertEqual(st_text.returncode, 0, st_text.stderr)
+        self.assertEqual(len(st_text.stdout.splitlines()), 2)
+
         d.type("\x1bs")
         d.wait(lambda: d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_active}").strip() == "1", "focus")
         d.type("q")
         self.assertEqual(d.exit_code(), 0)
         self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 3)
+
+        closed_json = d.cli("status", "--json")
+        self.assertEqual(closed_json.returncode, 0, closed_json.stderr)
+        self.assertEqual(json.loads(closed_json.stdout), open_items)
+        self.assertEqual(d.cli("status").stdout, st_text.stdout)
 
         self.assertEqual(d.cli("reload").returncode, 0)
         d.open()
@@ -194,6 +210,8 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 3)
         self.assertEqual(d.cli("stop", "--yes").returncode, 0)
         self.assertEqual(d.tmux("s", "list-windows", "-t", "main"), "")
+        self.assertEqual(json.loads(d.cli("status", "--json").stdout), [])
+        self.assertEqual(d.cli("status").stdout, "")
 
     def focus_sidebar(self):
         def focused():
@@ -301,6 +319,30 @@ class EndToEnd(unittest.TestCase):
         d.type("\x1b")
         d.wait(lambda: "Start in which folder?" not in d.sidebar(), "the cancelled folder prompt")
         self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 2)
+
+    def test_session_marks(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        d.type("\x1bn")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+
+        self.focus_sidebar()
+        d.type("cred\n")
+        d.wait(lambda: "●" in d.sidebar(), "a color mark")
+        # Reload and reopen the sidebar: the mark must survive.
+        d.type("q")
+        self.assertEqual(d.exit_code(), 0)
+        self.assertEqual(d.cli("reload").returncode, 0)
+        d.open()
+        d.wait(lambda: "●" in d.sidebar() and d.sidebar().count("api") == 2, "the mark after reload")
+        lines = [line for line in d.sidebar().splitlines() if "api" in line]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0].index("api"), lines[1].index("api"))
+
+        # Clear the mark.
+        self.focus_sidebar()
+        d.type("c\x7f\x7f\x7f\n")
+        d.wait(lambda: "●" not in d.sidebar(), "the cleared mark")
 
 
 if __name__ == "__main__":

@@ -147,6 +147,32 @@ def sidebar_pane():
     os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
+def clean_text(value):
+    return "".join(c for c in value if c.isprintable())
+
+
+def status(as_json=False):
+    """List running sessions without opening the sidebar or changing any files."""
+    attached, extra = claude.discover(claude.Processes())
+    items = [
+        {"name": str(w["name"]), "status": str(w["session"].get("status") or "unknown")}
+        for w in attached
+        if not w["dead"] and w["kind"] != "shell" and w["session"] is not None
+    ]
+    items.extend(
+        {"name": str(e["name"]), "status": str(e["session"].get("status") or "unknown")}
+        for e in extra
+    )
+    if hasattr(sys.stdout, "reconfigure") and (sys.stdout.encoding or "").lower() not in ("utf-8", "utf8"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if as_json:
+        print(json.dumps(items, ensure_ascii=False))
+    else:
+        for item in items:
+            print("%-8s %s" % (clean_text(item["status"]), clean_text(item["name"])))
+    return 0
+
+
 def reload():
     tmux.ui("kill-server")
     print("Layout stopped, sessions still running. Run deckrail to reopen it.")
@@ -175,6 +201,8 @@ def main(argv=None):
     p.add_argument("--version", action="version", version="deckrail " + __version__)
     sub = p.add_subparsers(dest="command", metavar="command")
     sub.add_parser("doctor", help="check setup and report problems without changing anything")
+    st = sub.add_parser("status", help="list running sessions without opening deckrail")
+    st.add_argument("--json", action="store_true", help="output as JSON")
     sub.add_parser("reload", help="restart the layout; sessions keep running")
     s = sub.add_parser("stop", help="end every session and quit")
     s.add_argument("-y", "--yes", action="store_true", help="don't ask")
@@ -185,6 +213,8 @@ def main(argv=None):
     if bad:
         print(bad, file=sys.stderr)
         return 1
+    if args.command == "status":
+        return status(args.json)
     if args.command == "reload":
         return reload()
     if args.command == "stop":

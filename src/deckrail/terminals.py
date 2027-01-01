@@ -8,11 +8,12 @@ isn't running.
 import os
 import re
 import shlex
+import stat
 import sys
 import time
 from enum import Enum
 
-from deckrail.tmux import run
+from deckrail.tmux import SOCKET, WINDOWS, run
 
 
 class FocusResult(Enum):
@@ -130,7 +131,7 @@ def konsole(tty):
 TERMINALS = [apple_terminal, konsole]
 
 
-def focus(tty):
+def focus_terminal(tty):
     for terminal in TERMINALS:
         result = terminal(tty)
         if result is True or result is FocusResult.WINDOW_FOCUSED:
@@ -138,3 +139,67 @@ def focus(tty):
         if result is FocusResult.TAB_SELECTED:
             return result
     return FocusResult.NOT_FOUND
+
+
+def external_sockets():
+    """Existing Unix sockets in tmux's socket directory, plus the inherited socket."""
+    if WINDOWS:
+        return
+    directory = os.path.join(os.environ.get("TMUX_TMPDIR", "/tmp"), "tmux-%d" % os.getuid())
+    try:
+        paths = [os.path.join(directory, name) for name in sorted(os.listdir(directory))]
+    except OSError:
+        paths = []
+    inherited = os.environ.get("TMUX", "").rsplit(",", 2)
+    if len(inherited) == 3 and os.path.isabs(inherited[0]):
+        paths.append(inherited[0])
+
+    own = {os.path.realpath(os.path.join(directory, SOCKET + suffix)) for suffix in ("-ui", "-s")}
+    seen = set()
+    for path in paths:
+        path = os.path.realpath(path)
+        if path in own or path in seen:
+            continue
+        seen.add(path)
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid():
+            yield path
+
+
+def focus_tmux(tty):
+    """Select the matching pane only when its session has an attached client."""
+    for socket in external_sockets():
+        # -N means never start a server, even if the socket goes away mid-command.
+        command = ("tmux", "-N", "-S", socket)
+        panes = run(*command, "list-panes", "-a", "-F",
+                    "#{pane_tty}\t#{session_id}\t#{window_id}\t#{pane_id}")
+        if panes.returncode:
+            continue
+        for line in panes.stdout.splitlines():
+            fields = line.split("\t")
+            if len(fields) != 4 or fields[0] != tty:
+                continue
+            _, session, window, pane = fields
+            clients = run(*command, "list-clients", "-t", session, "-F", "#{client_tty}")
+            attached = [c for c in clients.stdout.splitlines() if c]
+            if clients.returncode or not attached:
+                continue
+            if run(*command, "select-window", "-t", session + ":" + window).returncode:
+                continue
+            if run(*command, "select-pane", "-t", pane).returncode:
+                continue
+            for client in attached:
+                result = focus_terminal(client)
+                if result is not FocusResult.NOT_FOUND:
+                    return result
+    return FocusResult.NOT_FOUND
+
+
+def focus(tty):
+    result = focus_terminal(tty)
+    if result is FocusResult.NOT_FOUND:
+        return focus_tmux(tty)
+    return result
