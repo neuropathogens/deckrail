@@ -424,6 +424,70 @@ class Rows(unittest.TestCase):
         self.assertFalse(self.deck.searching)
         self.assertEqual(self.deck.search, "")
 
+    def test_search_finds_folder_and_shows_shortened_match(self):
+        home = os.path.abspath(os.path.join("synthetic", "home-owner-marker"))
+        folder = os.path.join(home, "projects", "Portal")
+        self.refresh([window("@1", 1, label="First"), window("@2", 2, label="No folder")],
+                     [{"pid": 1, "cwd": folder}, {"pid": 2}])
+        with mock.patch.object(sidebar.os.path, "expanduser", return_value=home):
+            self.deck.key("/")
+            for c in "pOrTaL":
+                self.deck.key(c)
+            self.assertEqual([r["key"] for r in self.deck.nav if "name" in r], ["@1"])
+            self.assertIn("folder: " + os.path.join("~", "projects", "Portal"),
+                          self.session_lines(width=80)["@1"][0])
+            self.assertIn("Portal", self.session_lines(width=22)["@1"][0])
+
+    def test_search_hides_the_home_name_but_matches_tilde(self):
+        home = os.path.abspath(os.path.join("synthetic", "home-owner-marker"))
+        folder = os.path.join(home, "docs")
+        external = home + "-other"
+        self.refresh([window("@1", 1, label="Home project"), window("@2", 2, label="Other project")],
+                     [{"pid": 1, "cwd": folder}, {"pid": 2, "cwd": external}])
+        with mock.patch.object(sidebar.os.path, "expanduser", return_value=home):
+            self.deck.key("/")
+            for c in "home-owner-marker":
+                self.deck.key(c)
+            self.assertEqual([r["key"] for r in self.deck.nav if "name" in r], ["@2"])
+            self.deck.key("\x1b")
+            self.deck.key("/")
+            self.deck.key("~")
+            self.assertEqual([r["key"] for r in self.deck.nav if "name" in r], ["@1"])
+
+    def test_search_branch_only_when_enabled_and_labels_match(self):
+        self.deck.settings["branch"] = True
+        with mock.patch.object(self.deck, "git_branch", return_value="feature/repair"):
+            self.refresh([window("@1", 1, label="Project")], [{"pid": 1, "cwd": os.path.abspath("project")}])
+        self.deck.key("/")
+        for c in "repair":
+            self.deck.key(c)
+        self.assertEqual([r["key"] for r in self.deck.nav if "name" in r], ["@1"])
+        self.assertIn("branch: feature/repair", self.session_lines(width=80)["@1"][0])
+        self.deck.settings["branch"] = False
+        self.deck.arrange()
+        self.assertFalse(self.deck.nav)
+
+    def test_search_prefers_name_match_over_folder_across_sections(self):
+        self.refresh([window("@1", 1, active="1", star="1", label="Current"),
+                      window("@2", 2, label="Portal"),
+                      window("@3", 3, label="Another")],
+                     [{"pid": 1, "cwd": os.path.abspath("portal")},
+                      {"pid": 3, "cwd": os.path.abspath("portal")}])
+        self.deck.key("/")
+        for c in "portal":
+            self.deck.key(c)
+        self.assertEqual(self.deck.current()["key"], "@2")
+        # A periodic refresh should not steal an explicit keyboard selection.
+        self.deck.key(sidebar.curses.KEY_DOWN)
+        self.assertEqual(self.deck.current()["key"], "@3")
+        self.deck.arrange()
+        self.assertEqual(self.deck.current()["key"], "@3")
+        self.deck.key("\x7f")
+        self.assertEqual(self.deck.current()["key"], "@2")
+        with mock.patch.object(self.deck, "activate") as activate:
+            self.deck.key("\n")
+            self.assertEqual(activate.call_args.args[0]["key"], "@2")
+
     def test_search_question_mark_does_not_open_help(self):
         self.deck.key("/")
         self.deck.key("?")
