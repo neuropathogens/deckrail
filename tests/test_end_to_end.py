@@ -213,6 +213,30 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(json.loads(d.cli("status", "--json").stdout), [])
         self.assertEqual(d.cli("status").stdout, "")
 
+    def test_branching_a_session(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+
+        def windows():
+            return d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}").split()
+
+        first = windows()[0]
+        self.focus_sidebar()
+        d.type("b")
+        d.wait(lambda: len(windows()) == 2, "the branched session")
+        copy = windows()[1]
+        d.wait(lambda: "--fork-session" in d.tmux("s", "capture-pane", "-p", "-J", "-t", copy), "the copy")
+        self.assertIn("--resume fake-", d.tmux("s", "capture-pane", "-p", "-J", "-t", copy))
+        self.assertIn(first, windows())
+
+        self.focus_sidebar()
+        d.type("s")
+        d.wait(lambda: "Shells" in d.sidebar(), "a shell")
+        self.focus_sidebar()
+        d.type("b")
+        d.wait(lambda: "Shells can't be branched" in d.sidebar(), "the message")
+        self.assertEqual(len(windows()), 3)
+
     def focus_sidebar(self):
         def focused():
             return self.d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_active}").strip() == "1"

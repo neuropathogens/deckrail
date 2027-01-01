@@ -76,6 +76,7 @@ In the sidebar:
 | `↑` `↓` `Enter` | choose and open |
 | `n` / `f` | new session here / in another folder |
 | `d` | new session in the selected session's folder |
+| `b` | branch: open a copy of the selected conversation, leaving the original running |
 | `r` | resume an earlier session |
 | `s` | open a shell |
 | `e` / `x` | rename / close |
