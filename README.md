@@ -136,6 +136,21 @@ Settings are saved in `~/.config/deckrail/config.json`. You can add your own the
 }
 ```
 
+The Option keys that work from anywhere can be changed too, for example when your keyboard layout or window manager needs one of them. Run `deckrail reload` afterwards:
+
+```json
+{
+  "shortcuts": {"new": "g", "find": "off", "focus": "x", "sessions": "off"}
+}
+```
+
+`new`, `find` and `focus` (moving between the sidebar and the session) each take one character, or `"off"`. `sessions` is `⌥1`-`⌥9`, and is `"on"` or `"off"`. Anything you leave out keeps its default. These can't be used, and go back to the default with a message:
+
+- `b d f m o p t v w y`, in either case, because Claude Code uses them with Option
+- `[` and `]`, because terminals use them to start control codes
+- `1`-`9` while `sessions` is on
+- the same key for two shortcuts: both go back to their defaults
+
 ## Commands
 
 - `deckrail`: open, or come back to running sessions
@@ -148,7 +163,7 @@ Settings are saved in `~/.config/deckrail/config.json`. You can add your own the
 
 Set `DECKRAIL_CLAUDE` if `claude` isn't on your PATH. If the sidebar crashes it restarts itself and logs to `~/.local/state/deckrail/sidebar.log`.
 
-`doctor` reports all four checks even if one fails, and exits 1 when a problem is found (0 otherwise). A missing config is normal on first run; invalid JSON or ignored settings are reported without renaming or repairing the file. A non-empty sidebar crash log is reported with its path, not its potentially sensitive contents. Both paths honor `XDG_CONFIG_HOME` / `XDG_STATE_HOME` when set.
+`doctor` also lists the Option keys in your settings. It reports every check even if one fails, and exits 1 when a problem is found (0 otherwise). A missing config is normal on first run; invalid JSON or ignored settings are reported without renaming or repairing the file. A non-empty sidebar crash log is reported with its path, not its potentially sensitive contents. Both paths honor `XDG_CONFIG_HOME` / `XDG_STATE_HOME` when set.
 
 ## How it works
 
