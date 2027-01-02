@@ -68,7 +68,11 @@ def offer():
         result = tmux.sessions(*args, "-c", cwd, *claude.command(settings.Settings(), "--resume", key))
         if result.returncode:
             print("Could not resume " + key[:8] + ": " + result.stderr.strip())
-        elif first:
+            continue
+        if first:
             tmux.load_common("s")
             tmux.sessions("set", "-s", "copy-command", tmux.copy_command())
             first = False
+        note = item.get("note")
+        if isinstance(note, str) and note:
+            tmux.sessions("set", tmux.SCOPE, "-t", "main:", "@note", note.encode("utf-8").hex())

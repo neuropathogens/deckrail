@@ -83,6 +83,7 @@ In the sidebar:
 | `e` / `x` | rename / close |
 | `w` | open the next session waiting for you, or else unread |
 | `u` | mark the selected session unread |
+| `t` | edit a session note shown below its name. Leave it blank to clear it. Notes are saved with restored sessions. |
 | `c` | set or clear a session's color or emoji mark |
 | `*` | star, which moves it to the top |
 | `m` | move to a section you name |
