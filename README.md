@@ -79,6 +79,7 @@ In the sidebar:
 | `N` | new session with a model and permissions you choose, just for that one |
 | `d` | new session in the selected session's folder |
 | `b` | branch: open a copy of the selected conversation, leaving the original running |
+| `v` | open the selected session side by side, switch the second view, or press again on it to close (sessions keep running) |
 | `S` | save the selected conversation as a Markdown file |
 | `r` | resume an earlier session |
 | `i` | bring in a session from **Other windows** |
@@ -98,7 +99,7 @@ In the sidebar:
 | `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |
 | `q` | quit; sessions keep running |
 
-After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json. Running sessions are skipped. Running `deckrail stop` clears the list. Recent folders for `f` are saved privately in folders.json beside config.json.
+After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json, with each session's note, star, section and mark. A resumed session gets these back, and the name you gave it with `e`. Running sessions are skipped. Running `deckrail stop` clears the list. Recent folders for `f` are saved privately in folders.json beside config.json.
 
 You can also click a row, section or setting. Drag a session onto another one to put it there, or onto a section's name to move it into that section; dragging a selected session to another section takes every selected one. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
 
