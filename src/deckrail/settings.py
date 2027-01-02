@@ -38,7 +38,7 @@ RESERVED = "bdfmoptvwy[]"
 DEFAULTS = {"title": "deckrail", "theme": "default", "permissions": "default", "width": 30,
             "hints": True, "branch": False, "notifications": False,
             "sections": [], "collapsed": [], "themes": {}, "symbols": "unicode",
-            "shortcuts": {}, "starting_points": []}
+            "shortcuts": {}, "starting_points": [], "terminal_themes": {}}
 
 
 def default_path():
@@ -65,6 +65,9 @@ def valid_starting_point(item):
 def valid(key, value):
     if type(value) is not type(DEFAULTS[key]):
         return False
+    if key == "terminal_themes":
+        return all(k in ("light", "dark") and isinstance(v, str) and bool(v)
+                   for k, v in value.items())
     if key == "starting_points":
         return all(valid_starting_point(item) for item in value)
     if key == "permissions":
@@ -152,8 +155,10 @@ class Settings:
                 found[name] = dict(THEMES["default"], **good)
         return found
 
-    def theme(self):
-        return self.themes().get(self["theme"], THEMES["default"])
+    def theme(self, terminal_theme=""):
+        themes = self.themes()
+        chosen = self["terminal_themes"].get(terminal_theme, self["theme"])
+        return themes.get(chosen, themes.get(self["theme"], THEMES["default"]))
 
     def claude_args(self, model="default", permissions=None):
         """Options for one session. Without permissions, the saved ones are used."""
