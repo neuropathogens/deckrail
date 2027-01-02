@@ -21,7 +21,7 @@ from deckrail.tmux import WINDOWS, program, run
 SEP = "|#|"
 WINDOW_FORMAT = SEP.join(["#{window_id}", "#{window_active}", "#{pane_pid}", "#{pane_dead}",
                           "#{@kind}", "#{@job}", "#{@star}", "#{@section}", "#{@mark}", "#{@note}",
-                          "#{@carried}", "#{@label}"])
+                          "#{@carried}", "#{@unread}", "#{@label}"])
 
 WORKING = {"busy"}
 NEEDS_YOU = {"waiting", "blocked"}
@@ -150,10 +150,10 @@ def discover(processes):
     found = live_sessions(processes)
     attached, jobs = [], set()
     for line in tmux.sessions("list-windows", "-t", "main", "-F", WINDOW_FORMAT).stdout.splitlines():
-        p = line.split(SEP, 11)
-        if len(p) != 12:
+        p = line.split(SEP, 12)
+        if len(p) != 13:
             continue
-        win, active, pid, dead, kind, job, star, section, mark, encoded, carried, label = p
+        win, active, pid, dead, kind, job, star, section, mark, encoded, carried, unread, label = p
         # Hex keeps user text out of the separator-delimited window format.
         try:
             note = bytes.fromhex(encoded).decode("utf-8")
@@ -166,7 +166,7 @@ def discover(processes):
         default = {"shell": "shell", "resume": "Resume a session"}.get(kind, "New session")
         attached.append(dict(
             win=win, active=active == "1", dead=dead == "1", kind=kind,
-            job=job, star=star == "1", custom=section, mark=mark, note=note, label=label,
+            job=job, star=star == "1", custom=section, mark=mark, note=note, label=label, unread=unread,
             name=label or carried or (s or {}).get("name") or default, session=s))
     extra = []
     for s in sorted(found.values(), key=lambda s: s.get("startedAt", 0)):

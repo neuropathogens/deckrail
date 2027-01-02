@@ -1333,9 +1333,10 @@ class Sessions(unittest.TestCase):
                 self.assertEqual(claude.Processes().tty({"pid": 1}), want)
 
 
-def window(win, pid, active="0", dead="0", kind="claude", job="", star="", section="", mark="", label="", note="", carried=""):
+def window(win, pid, active="0", dead="0", kind="claude", job="", star="", section="", mark="", label="", note="",
+           carried="", unread=""):
     return sidebar.SEP.join([win, active, str(pid), dead, kind, job, star, section, mark, note.encode().hex(),
-                             carried, label])
+                             carried, unread, label])
 
 
 class Rows(unittest.TestCase):
@@ -1946,6 +1947,8 @@ class Rows(unittest.TestCase):
             return next(i for i, w in enumerate(self.windows) if w[0] == win)
 
         def fake(*args):
+            if args[0] == "show":  # no stored marks
+                return mock.Mock(stdout="")
             if args[0] == "set":
                 value = "" if args[1].endswith("u") else args[5]
                 self.windows[find(args[3])][fields[args[4]]] = value
@@ -2591,6 +2594,120 @@ class Rows(unittest.TestCase):
         self.assertEqual(list(self.deck.remembered), ["@2"])
         save.assert_called_once_with({"s2": {"cwd": "/b", "name": "Two"}})
         self.assertEqual(self.deck.msg, "Couldn't close 1 session")
+
+
+class UnreadMarks(unittest.TestCase):
+    """Marks are kept in tmux, so a new Deck (a reload or a crash) finds them again."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path = d.name + "/config.json"
+        self.windows = ["@1", "@2", "@3"]
+        self.active = "@1"
+        self.status = {1: "idle", 2: "idle", 3: "idle"}  # pid -> status; a pid without a window is "Other windows"
+        self.options = {}   # window id, or "session", -> stored value
+        self.writes = []
+        for module, name, fake in (claude, "live_sessions", self.found), (tmux, "sessions", self.tmux), \
+                (tmux, "ui", mock.Mock(return_value=mock.Mock(stdout="", returncode=0))):
+            patch = mock.patch.object(module, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.start()
+
+    def found(self, processes):
+        return {pid: {"pid": pid, "status": status, "tty": "ttys001", "kind": "interactive", "entrypoint": "cli"}
+                for pid, status in self.status.items()}
+
+    def tmux(self, *args):
+        out = ""
+        if args[0] == "list-windows":
+            out = "\n".join(window(w, int(w[1:]), active=str(int(w == self.active)),
+                                   unread=self.options.get(w, "")) for w in self.windows)
+        elif args[0] == "show":
+            out = self.options.get("session", "")
+        elif args[0] == "set":
+            self.writes.append(args)
+            key = args[3] if args[2] == "-t" and args[3].startswith("@") else "session"
+            if args[-1] in ("@unread", "@unread_others"):  # unset
+                self.options.pop(key, None)
+            else:
+                self.options[key] = args[-1]
+        return mock.Mock(stdout=out, returncode=0)
+
+    def start(self):
+        """A sidebar that has just started, with nothing in memory."""
+        self.deck = sidebar.Deck(None, Settings(self.path))
+        self.deck.refresh()
+
+    def finish_work(self, pid):
+        for status in "busy", "idle":
+            self.status[pid] = status
+            self.deck.refresh()
+
+    def mark(self, key):
+        self.deck.cursor = key
+        self.deck.key("u")
+        self.deck.refresh()
+
+    def test_both_kinds_survive_a_restart(self):
+        self.finish_work(2)
+        self.mark("@3")
+        self.start()
+        self.assertEqual(self.deck.unread, {"@2", "@3"})
+        self.assertEqual(self.deck.manual_unread, {"@3"})
+        self.status.update({2: "busy", 3: "busy"})  # new work clears only the automatic one
+        self.deck.refresh()
+        self.assertEqual(self.deck.unread, {"@3"})
+
+    def test_manual_mark_on_the_open_session_survives(self):
+        self.mark("@1")
+        self.start()
+        self.assertEqual(self.deck.unread, {"@1"})
+
+    def test_opening_a_session_clears_its_mark_for_good(self):
+        self.finish_work(2)
+        self.mark("@3")
+        self.start()
+        self.assertEqual(self.deck.unread, {"@2", "@3"})
+        with mock.patch.object(self.deck, "to_main"):
+            for row in list(self.deck.rows):
+                self.deck.activate(row)
+        self.deck.refresh()
+        self.assertEqual(self.options, {})
+        self.start()
+        self.assertEqual(self.deck.unread, set())
+
+    def test_session_open_at_restart_is_not_unread_again(self):
+        self.finish_work(2)
+        self.active = "@2"
+        self.start()
+        self.assertEqual(self.deck.unread, set())
+        self.assertEqual(self.options, {})
+
+    def test_rows_without_a_window_keep_marks_until_they_close(self):
+        self.status.update({8: "idle", 9: "idle"})
+        self.deck.refresh()
+        self.finish_work(8)
+        self.mark("p9")
+        self.start()
+        self.assertEqual(self.deck.unread, {"p8", "p9"})
+        self.assertEqual(self.deck.manual_unread, {"p9"})
+        del self.status[8], self.status[9]
+        self.deck.refresh()
+        self.assertEqual(self.options, {})
+
+    def test_tmux_is_written_only_when_a_mark_changes(self):
+        self.status[9] = "idle"
+        self.deck.refresh()
+        self.mark("@3")
+        self.mark("p9")
+        self.assertEqual(len(self.writes), 2)
+        self.writes.clear()
+        self.deck.refresh()
+        self.start()
+        self.deck.refresh()
+        self.assertEqual(self.writes, [])
 
 
 class Notifications(unittest.TestCase):
@@ -3716,8 +3833,8 @@ class SplitViewTests(unittest.TestCase):
 
     def test_refresh_marks_split_window_visible_and_loud(self):
         attached = [
-            dict(win="@1", active=True, dead=False, kind="claude", job="", star=False, custom="", mark="", note="", name="api", session=None),
-            dict(win="@2", active=False, dead=False, kind="claude", job="", star=False, custom="", mark="", note="", name="app", session=None),
+            dict(win="@1", active=True, dead=False, kind="claude", job="", star=False, custom="", mark="", note="", unread="", name="api", session=None),
+            dict(win="@2", active=False, dead=False, kind="claude", job="", star=False, custom="", mark="", note="", unread="", name="app", session=None),
         ]
         with mock.patch.object(claude, "discover", return_value=(attached, [])), \
                 mock.patch.object(tmux, "split_pane_id", return_value="%7"), \
