@@ -66,7 +66,7 @@ From anywhere:
 | Key | Action |
 |---|---|
 | `⌥1`-`⌥9` | switch to a session |
-| `⌥f` | find a session from anywhere. Enter opens the match. Esc returns to the pane you started in. |
+| `⌥/` | find a session from anywhere. Enter opens the match. Esc returns to the pane you started in. |
 | `⌥n` | new session |
 | `⌥s` | move between the sidebar and the session |
 

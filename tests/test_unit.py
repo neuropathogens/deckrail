@@ -781,7 +781,7 @@ class Rows(unittest.TestCase):
             with self.subTest(active=active):
                 self.ui.reset_mock()
                 self.ui.return_value.stdout = active + "\n"
-                self.deck.key("\x1bf")
+                self.deck.key("\x1b/")
                 self.assertTrue(self.deck.searching)
                 self.deck.key("a")
                 self.deck.key("\x1b")
@@ -790,10 +790,23 @@ class Rows(unittest.TestCase):
                 panes = [c.args[-1] for c in self.ui.call_args_list if c.args[0] == "select-pane"]
                 self.assertEqual(panes, ["deck:0.0", "deck:0.1"] if active == "0" else [])
 
+    def test_global_find_restarts_an_open_filter_from_a_session(self):
+        self.refresh([window("@1", 1, active="1", label="api")], [])
+        self.deck.key("/")
+        self.deck.key("a")
+        self.assertEqual(self.deck.search, "a")
+        self.ui.return_value.stdout = "0"
+        self.deck.key("\x1b/")
+        self.assertTrue(self.deck.searching)
+        self.assertEqual(self.deck.search, "")
+        self.ui.assert_called_with("select-pane", "-t", "deck:0.0")
+        self.deck.key("\x1b")
+        self.ui.assert_called_with("select-pane", "-t", "deck:0.1")
+
     def test_global_find_opens_match(self):
         self.refresh([window("@1", 1, active="1", label="api"), window("@2", 2, label="web")], [])
         self.ui.return_value.stdout = "0"
-        self.deck.key("\x1bf")
+        self.deck.key("\x1b/")
         for key in "web":
             self.deck.key(key)
         with mock.patch.object(tmux, "sessions") as sessions:
@@ -1742,7 +1755,7 @@ class OptionKeys(unittest.TestCase):
         self.deck.scr.getmaxyx.return_value = (24, 80)
 
     def test_shortcut_key_recognizes_only_forwarded_option_shortcuts(self):
-        for ch in "123456789nf":
+        for ch in "123456789n/":
             with self.subTest(ch=ch):
                 self.assertEqual(sidebar.shortcut_key("\x1b" + ch), ch)
                 self.assertIsNone(sidebar.shortcut_key(ch))
@@ -1789,7 +1802,7 @@ class OptionKeys(unittest.TestCase):
             screen.timeout.assert_not_called()
 
     def test_ask_ignores_option_shortcuts_and_keeps_plain_digits_and_n(self):
-        keys = ["\x1b", "f", "\x1b", "1", "a", "1", "\x1b", "9", "9", "\x1b", "n", "n", "\n"]
+        keys = ["\x1b", "/", "\x1b", "1", "a", "1", "\x1b", "9", "9", "\x1b", "n", "n", "\n"]
         self.deck.scr.get_wch.side_effect = keys
         with mock.patch.object(self.deck, "draw"), mock.patch.object(self.deck, "put"):
             self.assertEqual(self.deck.ask("Prompt"), "a19n")

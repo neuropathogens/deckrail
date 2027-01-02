@@ -376,6 +376,17 @@ class EndToEnd(unittest.TestCase):
         d.type("\x1b2")
         d.wait(lambda: active_window() == second, "Option+2 to switch to the second session")
 
+        # Open the filter from a session, then return to that session.
+        d.type("\x1b/")
+        d.wait(lambda: d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_active}").strip() == "1",
+               "Option+/ to focus the sidebar")
+        d.type("api")
+        d.wait(lambda: "/api" in d.sidebar(), "typing into the filter")
+        d.type("\x1b")
+        d.wait(lambda: d.tmux("ui", "display", "-p", "-t", "deck:0.1", "#{pane_active}").strip() == "1",
+               "Escape to return to the session")
+        self.assertEqual(active_window(), second)
+
         # Settings screen: plain 1 and n must stay in settings, Option+1 switches away.
         self.focus_sidebar()
         d.type(",")
@@ -389,6 +400,7 @@ class EndToEnd(unittest.TestCase):
         # Rename prompt: Option keys are ignored, plain digits and n are kept.
         self.focus_sidebar()
         d.type("e\x7f\x7f\x7f1n")
+        d.type("\x1b/")
         d.type("\x1b1")
         d.type("\x1b2")
         d.type("\x1bn")

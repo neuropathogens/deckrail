@@ -18,7 +18,7 @@ else:
 
 SEP = claude.SEP
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-SHORTCUTS = "123456789nf"
+SHORTCUTS = "123456789n/"
 ESCAPE_TIMEOUT = 25
 MARK_COLORS = {
     "red": (196, 1),
@@ -36,7 +36,7 @@ HINTS = ["\u23251-9 switch  \u2325n new", "\u2325s sidebar", "\u2191\u2193 \u23c
          "s shell  x close  q quit", "* star  m section  J/K move", ", settings  u unread  ? help"]
 HELP = [
     ("Anywhere", [
-        "⌥1-9 switch session", "⌥n new  ⌥f find", "⌥s   toggle focus",
+        "⌥1-9 switch session", "⌥n new  ⌥/ find", "⌥s   toggle focus",
     ]),
     ("Sidebar", [
         "↑/k ↓/j select  w next", "Enter open  b copy", "Space select/toggle",
@@ -792,7 +792,7 @@ class Deck:
         elif c == "?" and not self.searching:
             self.help_top = 0
             return
-        if self.searching and c != curses.KEY_MOUSE:
+        if self.searching and c != curses.KEY_MOUSE and target != "/":
             if target is not None:
                 return
             if c == "\x1b":
@@ -833,9 +833,9 @@ class Deck:
                     self.cursor = matches[0]["key"]
                 self.reveal = True
             return
-        if target == "f" or (c == "/" and self.editing is None and self.options is None):
+        if target == "/" or (c == "/" and self.editing is None and self.options is None):
             self.return_after_search = False
-            if target == "f":
+            if target == "/":
                 self.editing = self.options = None
                 # The periodic focus poll can be a second behind a pane switch.
                 active = tmux.ui("display", "-p", "-t", "deck:0.0", "#{pane_active}")
