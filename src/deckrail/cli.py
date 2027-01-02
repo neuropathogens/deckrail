@@ -197,7 +197,8 @@ def go(name):
             print("  " + clean_text(str(w["name"])), file=sys.stderr)
         return 1
     chosen = clean_text(str(found[0]["name"]))
-    if tmux.sessions("select-window", "-t", found[0]["win"]).returncode:
+    # Name the session: with split view open, a bare window id can switch the other view.
+    if tmux.sessions("select-window", "-t", "%s:%s" % (tmux.MAIN_SESSION, found[0]["win"])).returncode:
         print("Could not switch to %s." % chosen, file=sys.stderr)
         return 1
     if tmux.ui("list-clients").stdout.strip():

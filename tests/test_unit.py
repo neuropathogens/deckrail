@@ -2527,7 +2527,7 @@ class Go(unittest.TestCase):
         return code, out.getvalue() + err.getvalue(), calls
 
     def switched(self, win):
-        return 0, "", [("select-window", "-t", win), ("select-pane", "-t", "deck:0.1")]
+        return 0, "", [("select-window", "-t", "main:" + win), ("select-pane", "-t", "deck:0.1")]
 
     def test_exact_name_wins_over_part_of_another(self):
         self.assertEqual(self.go("api"), self.switched("@1"))
@@ -2559,13 +2559,13 @@ class Go(unittest.TestCase):
 
     def test_closed_deckrail_selects_for_next_time(self):
         code, text, calls = self.go("tests", clients="")
-        self.assertEqual((code, calls), (0, [("select-window", "-t", "@2")]))
+        self.assertEqual((code, calls), (0, [("select-window", "-t", "main:@2")]))
         self.assertEqual(text, "deckrail isn't open. You'll see api tests when you run deckrail.\n")
 
     def test_a_session_that_just_ended(self):
         code, text, calls = self.go("tests", returncode=1)
         self.assertEqual((code, text), (1, "Could not switch to api tests.\n"))
-        self.assertEqual(calls, [("select-window", "-t", "@2")])
+        self.assertEqual(calls, [("select-window", "-t", "main:@2")])
 
     def test_control_characters_never_reach_the_terminal(self):
         windows = [window("@1", 1, label="a\x1b[31mred"), window("@2", 2, label="a\x07bell")]

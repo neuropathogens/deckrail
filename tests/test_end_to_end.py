@@ -656,6 +656,15 @@ class EndToEnd(unittest.TestCase):
         d.type("\x1b1")
         d.wait(lambda: active_in("main-split") == first, "Option+1 switching the right split pane")
 
+        # From another terminal, go switches the left pane and leaves the right one alone.
+        d.tmux("s", "set", "-w", "-t", second, "@label", "Two")
+        d.wait(lambda: "Two" in d.sidebar(), "the new name")
+        d.tmux("s", "select-window", "-t", "main:" + first)
+        self.assertEqual(d.cli("go", "Two").returncode, 0)
+        self.assertEqual((active_in("main"), active_in("main-split")), (second, first))
+        d.tmux("s", "set", "-w", "-u", "-t", second, "@label")
+        d.wait(lambda: "Two" not in d.sidebar(), "the old name")
+
         # Reordering sessions with J/K keeps each grouped view on its own window.
         d.tmux("ui", "select-pane", "-t", "deck:0.1")
         d.type("\x1b2")
