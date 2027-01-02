@@ -100,7 +100,7 @@ You can also click a row, section or setting. On macOS, `⌥` has to act as Meta
 
 ## Make it yours
 
-Press `,` to change the name at the top, theme, width, key hints, Git branch display, and the permissions new sessions start with. Collapsed sections still show sessions that need you.
+Press `,` to change the name at the top, theme, width, key hints, Git branch display, session order (As arranged, your own order, or Recent activity, most recently changed status first within each section), and the permissions new sessions start with. Collapsed sections still show sessions that need you.
 
 **The terminal title** shows how many sessions need you, such as `(2) deckrail`, so you can tell even when the window is behind others.
 

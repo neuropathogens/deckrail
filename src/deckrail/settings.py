@@ -13,6 +13,9 @@ PERMISSIONS = {
 # Claude Code's --model for one new session. "default" passes nothing here too.
 MODELS = {"default": "Claude's default", "opus": "Opus", "sonnet": "Sonnet", "haiku": "Haiku", "fable": "Fable"}
 WIDTHS = [24, 26, 28, 30, 32, 36, 40, 48]
+# How sessions are ordered within their section: as the user arranged them,
+# or by when their status last changed, most recent first.
+ORDERS = {"arranged": "As arranged", "recent": "Recent activity"}
 
 # 256-color numbers; -1 keeps the terminal's own color.
 THEMES = {
@@ -31,7 +34,7 @@ THEMES = {
 }
 
 DEFAULTS = {"title": "deckrail", "theme": "default", "permissions": "default", "width": 30,
-            "hints": True, "branch": False, "notifications": False,
+            "hints": True, "branch": False, "notifications": False, "order": "arranged",
             "sections": [], "collapsed": [], "themes": {}}
 
 
@@ -45,6 +48,8 @@ def valid(key, value):
         return False
     if key == "permissions":
         return value in PERMISSIONS
+    if key == "order":
+        return value in ORDERS
     if key == "width":
         return 20 <= value <= 80
     if key in ("sections", "collapsed"):
