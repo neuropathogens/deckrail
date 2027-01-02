@@ -11,7 +11,9 @@ import operator
 import os
 import re
 import shutil
+import signal
 import tempfile
+import time
 
 from deckrail import tmux, windows
 from deckrail.tmux import WINDOWS, program, run
@@ -22,6 +24,9 @@ WINDOW_FORMAT = SEP.join(["#{window_id}", "#{window_active}", "#{pane_pid}", "#{
 
 WORKING = {"busy"}
 NEEDS_YOU = {"waiting", "blocked"}
+# A process starts a few seconds before its session. This many ms after it is still taken for an inexact
+# clock. More would be wrong: Windows can give the number of an ended process away within a minute.
+START_MARGIN = 5000
 
 # Set by Claude Code for its own child processes. If deckrail is started from
 # inside a session these would leak into every new one. User settings such as
@@ -58,7 +63,7 @@ class Processes:
         key = (s["pid"], s.get("startedAt"))
         if WINDOWS:  # no ttys, and a number is Claude's only if its process is older than the session
             born = windows.created(s["pid"])
-            return None if born is None or born > (key[1] or born) + 60000 else ""
+            return None if born is None or born > (key[1] or born) + START_MARGIN else ""
         if key not in self.seen:
             out = run("ps", "-o", "tty=,command=", "-p", str(s["pid"])).stdout.split(None, 1)
             is_claude = len(out) == 2 and "claude" in out[1]
@@ -86,6 +91,50 @@ def live_sessions(processes):
         if s["tty"] is not None:
             found[s["pid"]] = s
     return found
+
+
+def started(pid):
+    """When a running process started, in ms since 1970, or None if that can't be told."""
+    if WINDOWS:
+        return windows.created(pid)
+    # The elapsed time is [[days-]hours:]minutes:seconds in every language, unlike the start time.
+    age = re.fullmatch(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)", run("ps", "-o", "etime=", "-p", str(pid)).stdout.strip())
+    if not age:
+        return None
+    days, hours, minutes, seconds = (int(n or 0) for n in age.groups())
+    return (time.time() - ((days * 24 + hours) * 60 + minutes) * 60 - seconds) * 1000
+
+
+def same_process(s):
+    """Whether a session's process is surely the one that wrote its file. Process ids are reused."""
+    pid, since = s.get("pid"), s.get("startedAt")
+    if type(pid) is not int or pid < 2 or type(since) not in (int, float):
+        return False
+    born = started(pid)
+    return born is not None and born <= since + START_MARGIN
+
+
+def end(s):
+    """Ask a session's process to end, never by force. Call same_process() right before."""
+    if WINDOWS:  # os.kill would end it by force there
+        return False
+    try:
+        os.kill(s["pid"], signal.SIGTERM)
+    except OSError:
+        return False
+    return True
+
+
+def ended(s):
+    """Whether a session's process is gone. In doubt it isn't: a conversation must never run twice."""
+    if WINDOWS:
+        return Processes().tty(s) is None
+    try:
+        os.kill(s["pid"], 0)
+    except OSError:  # no such process, or the number now belongs to someone else's
+        return True
+    program = run("ps", "-o", "command=", "-p", str(s["pid"])).stdout.strip()
+    return bool(program) and "claude" not in program
 
 
 def in_pane(pid, sessions):
@@ -123,7 +172,7 @@ def discover(processes):
         job = s.get("sessionId", "")[:8]
         name = s.get("name") or "Unnamed session"
         if s.get("kind") == "interactive":
-            if s.get("entrypoint") == "cli" and s["tty"]:
+            if s.get("entrypoint") == "cli" and (s["tty"] or WINDOWS):  # nothing has a tty there
                 extra.append(dict(section="Other windows", name=name, session=s, tty=s["tty"]))
         elif job not in jobs:
             extra.append(dict(section="Background", name=name, session=s, job=job))

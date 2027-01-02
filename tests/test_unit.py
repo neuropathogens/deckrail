@@ -254,6 +254,357 @@ class Branching(unittest.TestCase):
             self.assertEqual(deck.msg, message)
 
 
+class BringingIn(unittest.TestCase):
+    """A session from another window. Nothing here touches a real process."""
+
+    WINDOWS = False
+    PID = 4242
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.folder = os.path.join(d.name, "project")
+        os.mkdir(self.folder)
+        os.makedirs(os.path.join(d.name, "projects", "any"))
+        self.transcript = os.path.join(d.name, "projects", "any", "abc-1.jsonl")
+        with open(self.transcript, "w"):
+            pass
+        self.now = 1000.0
+        self.live = {self.PID: {"pid": self.PID, "sessionId": "abc-1", "startedAt": 5000000, "cwd": self.folder, "tty": "ttys001",
+                                "kind": "interactive", "entrypoint": "cli", "name": "api", "status": "idle"}}
+        self.born = 4998000        # when the process with that number started
+        self.ends = True           # whether it ends when asked to
+        self.windows = []          # deckrail's own
+        self.opened, self.labels, self.events = [], [], []
+        self.deck = sidebar.Deck(mock.Mock(), Settings(d.name + "/config.json"))
+        self.deck.scr.getmaxyx.return_value = (30, 30)
+        self.deck.ask = mock.Mock(side_effect=self.answer)
+        self.reply, self.meanwhile = "y", lambda: None
+        for target, name, new in (
+                (claude, "WINDOWS", self.WINDOWS), (tmux, "WINDOWS", self.WINDOWS),
+                (tmux, "SCOPE", "-w"), (tmux, "ui", mock.Mock()), (tmux, "sessions", self.sessions),
+                (tmux, "split_pane_id", lambda: ""),
+                (claude, "live_sessions", lambda processes: {pid: dict(s) for pid, s in self.live.items()}),
+                (claude, "started", lambda pid: self.born), (claude, "ended", lambda s: self.PID not in self.live),
+                (claude.os, "kill", self.kill), (windows, "parents", lambda: {}),
+                (sidebar.time, "monotonic", lambda: self.now)):
+            patch = mock.patch.object(target, name, new)
+            patch.start()
+            self.addCleanup(patch.stop)
+        env = mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=d.name, DECKRAIL_CLAUDE="/bin/claude")
+        env.start()
+        self.addCleanup(env.stop)
+        self.poll()
+        self.deck.cursor = "p%d" % self.PID
+
+    def answer(self, prompt):
+        self.meanwhile()
+        return self.reply
+
+    def kill(self, pid, sig):
+        self.events.append((pid, sig))
+        if self.ends:
+            self.live.pop(pid, None)
+
+    def sessions(self, *args):
+        if args[0] == "new-window":
+            self.events.append("open")
+            self.opened.append(args)
+            self.windows = [window("@9", 77)]
+            return mock.Mock(stdout="@9\n", returncode=0)
+        if "@label" in args:
+            self.labels.append(args[-1])
+        return mock.Mock(stdout="\n".join(self.windows), returncode=0)
+
+    def poll(self, seconds=1):
+        self.now += seconds
+        self.deck.refresh()
+        self.deck.keep_bringing()
+
+    def screen(self):
+        self.deck.scr.addstr.reset_mock()
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        rows = {c.args[0]: c.args[2].strip() for c in self.deck.scr.addstr.call_args_list}
+        return " ".join(rows[y] for y in sorted(rows))
+
+    def assert_left_alone(self, message):
+        self.poll()
+        self.assertEqual((self.events, self.opened), ([], []))
+        self.assertIn(self.PID, self.live)
+        self.assertEqual(self.deck.msg, message)
+        self.assertIsNone(self.deck.bringing)
+
+    def assert_opened(self):
+        self.assertEqual(len(self.opened), 1)
+        args = self.opened[0]
+        self.assertEqual(args[args.index("-c") + 1], self.folder)
+        self.assertEqual(list(args[-len(tmux.program("x")):]), tmux.program("/bin/claude", "--resume", "abc-1")[-len(tmux.program("x")):])
+        self.assertNotIn("--fork-session", " ".join(args))
+        self.assertEqual(self.labels, ["api"])
+
+
+class BringingInElsewhere(BringingIn):
+    """macOS and Linux, where deckrail can ask a process to end."""
+
+    def test_an_idle_session(self):
+        self.deck.key("i")
+        self.assertEqual(self.events, [(self.PID, claude.signal.SIGTERM)])
+        self.poll()
+        self.assertEqual(self.events, [(self.PID, claude.signal.SIGTERM), "open"])  # first gone, then opened
+        self.assert_opened()
+        self.live[77] = dict(pid=77, sessionId="abc-1", cwd=self.folder, name="api", status="idle")
+        self.poll()
+        self.assertIsNone(self.deck.bringing)
+        self.assertEqual([(r["section"], r["name"]) for r in self.deck.rows], [("Sessions", "api")])
+
+    def test_it_waits_until_the_other_one_is_gone(self):
+        self.ends = False
+        self.deck.key("i")
+        self.poll()
+        self.poll()
+        self.assertEqual(self.opened, [])
+        self.assertIn("Waiting for it to end.", self.screen())
+        self.live.clear()
+        self.poll()
+        self.assert_opened()
+
+    def test_saying_no(self):
+        for self.reply in ("n", "", None):
+            self.deck.key("i")
+            self.assert_left_alone("")
+
+    def test_sessions_that_are_not_idle(self):
+        for status, message in (("busy", "It's still working"), ("waiting", "It's waiting for an answer"),
+                                ("blocked", "It's waiting for an answer"), ("shell", "It isn't idle"),
+                                (None, "It isn't idle")):
+            self.live[self.PID]["status"] = status
+            self.deck.key("i")
+            self.assert_left_alone(message)
+        self.deck.ask.assert_not_called()
+
+    def test_what_changes_while_the_question_is_on_screen(self):
+        def change(**values):
+            return lambda: self.live[self.PID].update(values)
+        for self.meanwhile, message in ((change(status="busy"), "It's still working"),
+                                        (change(status="waiting"), "It's waiting for an answer"),
+                                        (change(status="idle", sessionId="def-2"), "It changed, so it stays there")):
+            self.live[self.PID].update(status="idle")
+            self.deck.key("i")
+            self.assert_left_alone(message)
+
+    def test_a_session_that_ends_during_the_question(self):
+        self.meanwhile = self.live.clear
+        self.deck.key("i")
+        self.poll()
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.deck.msg, "It isn't running any more")
+
+    def test_a_process_id_that_now_belongs_to_something_else(self):
+        for self.born in (5000000 + claude.START_MARGIN + 1, None):
+            self.deck.key("i")
+            self.assert_left_alone("Can't tell if that's still its process")
+        self.deck.ask.assert_not_called()
+        self.born = 4998000
+        self.meanwhile = lambda: setattr(self, "born", 9000000)  # reused while the question was on screen
+        self.deck.key("i")
+        self.assert_left_alone("Can't tell if that's still its process")
+
+    def test_a_process_that_does_not_end_in_time(self):
+        self.ends = False
+        self.deck.key("i")
+        self.poll(sidebar.END_TIMEOUT - 1)
+        self.assertIsNotNone(self.deck.bringing)
+        self.poll(2)
+        self.assertEqual(self.events, [(self.PID, claude.signal.SIGTERM)])  # asked once, and never by force
+        self.assertIn("It hasn't ended, so it stays there", self.deck.msg)
+        self.assertIn("claude --resume abc-1", self.deck.msg)
+        self.live.clear()  # it ends much later: nothing opens
+        self.poll()
+        self.assertEqual(self.opened, [])
+
+    def test_escape_stops_the_wait_and_says_how_to_get_it_back(self):
+        self.ends = False
+        self.deck.key("i")
+        self.deck.key("\x1b")
+        self.live.clear()
+        self.poll()
+        self.assertEqual(self.opened, [])
+        self.assertIn("claude --resume abc-1", self.screen())
+
+    def test_an_end_request_that_is_refused(self):
+        with mock.patch.object(claude.os, "kill", side_effect=PermissionError):
+            self.deck.key("i")
+        self.assert_left_alone("Can't end it, so it stays there")
+
+    def test_failing_to_open_says_how_to_get_it_back(self):
+        self.deck.key("i")
+        with mock.patch.object(self.deck, "open_window", return_value=None):
+            self.poll()
+        self.assertIn("It didn't open here", self.deck.msg)
+        self.assertIn("claude --resume abc-1", self.deck.msg)
+        self.assertIsNone(self.deck.bringing)
+
+    def test_a_resume_that_exits_says_how_to_get_it_back(self):
+        for left in ([window("@9", 77, dead="1")], []):
+            self.live[self.PID] = dict(self.live.get(self.PID) or self.first)
+            self.first = dict(self.live[self.PID])
+            self.windows = []
+            self.poll()
+            self.deck.cursor = "p%d" % self.PID
+            self.deck.key("i")
+            self.poll()
+            self.windows = left
+            self.poll()
+            self.assertIn("claude --resume abc-1", self.deck.msg)
+            self.assertIsNone(self.deck.bringing)
+
+    def test_a_conversation_that_already_runs_somewhere_else_is_not_opened_again(self):
+        self.live[5] = dict(self.live[self.PID], pid=5)
+        self.deck.key("i")
+        self.poll()
+        self.assertEqual(self.opened, [])
+        self.assertEqual(self.deck.msg, "It's open somewhere else too")
+
+    def test_nothing_is_ended_that_could_not_be_resumed(self):
+        os.remove(self.transcript)
+        self.deck.key("i")
+        self.assert_left_alone("Nothing to resume yet")
+        for cwd in (None, os.path.join(self.folder, "gone")):
+            self.live[self.PID]["cwd"] = cwd
+            self.deck.key("i")
+            self.assert_left_alone("No such folder")
+
+    def test_only_sessions_from_other_windows(self):
+        self.deck.bring({"win": "@1", "section": "Sessions"})
+        self.assertEqual(self.deck.msg, "It's already open here")
+        self.deck.bring({"win": None, "section": "Background"})
+        self.assertEqual(self.deck.msg, "Press Enter to open it")
+        self.deck.cursor = "section:Other windows"
+        self.deck.key("i")
+        self.assertEqual(self.deck.msg, "Choose a session first")
+
+    def test_a_placeholder_name_is_not_kept(self):
+        self.live[self.PID].update(name="New session", nameSource="derived")
+        self.deck.key("i")
+        self.poll()
+        self.assertEqual((len(self.opened), self.labels), (1, []))
+
+    def test_the_question_and_help_fit_the_sidebar(self):
+        self.deck.key("i")
+        question = self.deck.ask.call_args.args[0]
+        self.assertEqual(sidebar.fit(" " + question, 29).rstrip(), " " + question)
+        self.assertIn("i bring in", str(sidebar.HELP))
+
+
+class BringingInOnWindows(BringingIn):
+    """Nothing can be ended gently there, so the user closes the other window."""
+
+    WINDOWS = True
+
+    def test_it_opens_once_the_user_closed_the_other_one(self):
+        self.deck.key("i")
+        self.poll(60)
+        self.assertEqual((self.events, self.opened), ([], []))
+        self.assertIn("Close it in its window and it opens here. Esc cancels", self.screen())
+        self.live.clear()
+        self.poll()
+        self.assertEqual(self.events, ["open"])
+        self.assert_opened()
+
+    def test_escape_quitting_and_time_stop_the_wait(self):
+        for stop in (lambda: self.deck.key("\x1b"), lambda: self.deck.key("q"),
+                     lambda: self.poll(sidebar.CLOSE_TIMEOUT + 1)):
+            closed = dict(self.live)
+            self.deck.key("i")
+            self.assertTrue(self.deck.waiting())
+            with mock.patch.object(tmux, "detach"):
+                stop()
+            self.assertIsNone(self.deck.bringing)
+            self.live.clear()
+            self.poll()
+            self.assertEqual(self.opened, [])
+            self.live.update(closed)
+            self.poll()
+            self.deck.cursor = "p%d" % self.PID
+
+    def test_leaving_the_sidebar_stops_the_wait(self):
+        self.deck.focused = False  # the last poll can be older than the key
+        self.deck.key("i")
+        self.poll()
+        self.assertTrue(self.deck.waiting())
+        self.deck.focused = False  # the next one saw the focus go to a session
+        self.assert_left_alone("You left the sidebar, so deckrail stopped waiting")
+        self.live.clear()
+        self.poll()
+        self.assertEqual(self.opened, [])
+
+    def test_another_conversation_in_that_window_stops_the_wait(self):
+        self.deck.key("i")
+        self.live[self.PID]["sessionId"] = "def-2"
+        self.assert_left_alone("There's another conversation in that window now")
+
+    def test_a_working_session_is_left_alone(self):
+        self.live[self.PID]["status"] = "busy"
+        self.deck.key("i")
+        self.assert_left_alone("It's still working")
+
+    def test_deckrail_never_ends_a_process(self):
+        self.assertFalse(claude.end({"pid": self.PID}))
+        self.assertEqual(self.events, [])
+
+
+del BringingIn  # only a base for the two above
+
+
+class ProcessIdentity(unittest.TestCase):
+    def ps(self, out):
+        return mock.patch.object(claude, "run", return_value=mock.Mock(stdout=out))
+
+    def test_start_time_from_ps(self):
+        for out, seconds in (("      05", None), ("   00:05\n", 5), ("01:02:03\n", 3723), ("2-01:02:03\n", 176523), ("", None)):
+            with mock.patch.object(claude, "WINDOWS", False), self.ps(out), \
+                 mock.patch.object(claude.time, "time", return_value=1000000.0):
+                self.assertEqual(claude.started(7), seconds and (1000000 - seconds) * 1000)
+
+    def test_files_that_cannot_prove_which_process_they_mean(self):
+        with mock.patch.object(claude, "started", return_value=1000):
+            self.assertTrue(claude.same_process({"pid": 7, "startedAt": 1500}))
+            for s in ({"pid": 7}, {"pid": 7, "startedAt": "1500"}, {"pid": 0, "startedAt": 1500}, {"startedAt": 1500},
+                      {"pid": -7, "startedAt": 1500}, {"pid": True, "startedAt": 1500}):  # 0 and -7 mean whole groups
+                self.assertFalse(claude.same_process(s), s)
+
+    def test_a_number_given_away_within_a_minute(self):
+        s = {"pid": 7, "startedAt": 1000000}
+        with mock.patch.object(claude, "WINDOWS", True):
+            for born, same in ((998000, True), (1001000, True), (1051000, False)):
+                with mock.patch.object(windows, "created", return_value=born):
+                    self.assertEqual(claude.same_process(s), same)
+                    self.assertEqual(claude.Processes().tty(s), "" if same else None)
+                    self.assertEqual(claude.ended(s), not same)
+
+    def test_gone_only_when_sure(self):
+        with mock.patch.object(claude, "WINDOWS", False):
+            for error, out, want in ((None, "/bin/claude\n", False), (None, "", False), (None, "vim\n", True),
+                                     (ProcessLookupError, "", True), (PermissionError, "", True)):
+                with mock.patch.object(claude.os, "kill", side_effect=error) as kill, self.ps(out):
+                    self.assertEqual(claude.ended({"pid": 7}), want, (error, out))
+                kill.assert_called_once_with(7, 0)
+
+    @unittest.skipIf(tmux.WINDOWS, "needs ps and signals")
+    def test_a_real_process(self):
+        child = subprocess.Popen(["/bin/sh", "-c", "read x", "claude"], stdin=subprocess.PIPE)
+        self.addCleanup(child.stdin.close)
+        s = {"pid": child.pid, "startedAt": time.time() * 1000}
+        self.assertTrue(claude.same_process(s))
+        self.assertFalse(claude.same_process(dict(s, startedAt=s["startedAt"] - 3600000)))
+        self.assertFalse(claude.ended(s))
+        self.assertTrue(claude.end(s))
+        child.wait(10)
+        self.assertTrue(claude.ended(s))
+        self.assertFalse(claude.same_process(s))
+
+
 class Version(unittest.TestCase):
     def test_parse(self):
         for text, want in (("tmux 3.4", (3, 4)), ("tmux 3.8a", (3, 8)), ("tmux next-3.7", (3, 7)), ("tmux master", None)):
@@ -830,6 +1181,7 @@ class Rows(unittest.TestCase):
         self.assertEqual(self.deck.search, "1n")
         self.assertEqual([r["name"] for r in self.deck.nav if "name" in r], ["api-1n"])
 
+    @mock.patch.object(claude, "WINDOWS", False)
     def test_groups_in_order(self):
         rows = self.refresh(
             [window("@1", 1, kind="shell"), window("@2", 2, active="1"), window("@3", 3, label="mine")],
@@ -838,6 +1190,14 @@ class Rows(unittest.TestCase):
              {"pid": 6, "name": "no terminal", "tty": ""}])
         self.assertEqual(rows, [("Sessions", "api"), ("Sessions", "mine"), ("Shells", "shell"),
                                 ("Background", "job"), ("Other windows", "elsewhere")])
+
+    def test_windows_lists_other_windows_without_a_tty(self):
+        with mock.patch.object(claude, "WINDOWS", True), mock.patch.object(windows, "parents", return_value={}):
+            self.assertEqual(self.refresh([], [{"pid": 6, "name": "elsewhere", "tty": ""}]), [("Other windows", "elsewhere")])
+        with mock.patch.object(terminals, "focus") as focus:
+            self.deck.activate(self.deck.rows[0])
+        focus.assert_not_called()
+        self.assertEqual(self.deck.msg, "Can't focus that window")
 
     def test_attached_background_job_is_listed_once(self):
         rows = self.refresh([window("@1", 9, job="abcdefgh")],
@@ -1998,6 +2358,7 @@ class Status(unittest.TestCase):
         self.assertEqual(self.run_status([], [], returncode=1, stderr="no server running"), "")
         self.assertEqual(json.loads(self.run_status([], [], as_json=True, returncode=1, stderr="no server running")), [])
 
+    @mock.patch.object(claude, "WINDOWS", False)
     def test_text_json_parity_labels_fallbacks_and_exclusions(self):
         windows = [
             window("@1", 10, label="Custom API"),
