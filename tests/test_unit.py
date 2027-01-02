@@ -1954,9 +1954,17 @@ class Completion(unittest.TestCase):
             if not exe:
                 continue
             check = [exe, "--no-execute"] if shell == "fish" else [exe, "-n"]
-            result = subprocess.run(check + ["/dev/stdin"], input=cli.completion_script(shell),
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, shell + ": " + result.stderr)
+            result = subprocess.run(check, input=cli.completion_script(shell).encode(),
+                                    capture_output=True)
+            self.assertEqual(result.returncode, 0,
+                             shell + ": " + result.stderr.decode(errors="replace"))
+
+    def test_zsh_script_registers_itself_when_evaluated(self):
+        # With eval the script runs outside completion, so it must call
+        # compdef itself instead of running _deckrail directly.
+        script = cli.completion_script("zsh")
+        self.assertIn("compdef _deckrail deckrail", script)
+        self.assertIn('if [ "$funcstack[1]" = "_deckrail" ]; then', script)
 
 class Focus(unittest.TestCase):
     def test_first_terminal_that_answers_wins(self):

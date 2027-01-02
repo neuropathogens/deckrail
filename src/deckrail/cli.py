@@ -278,7 +278,17 @@ def completion_script(shell):
                 args.append(_single_quoted("1:shell:(%s)" % " ".join(choices)))
             if args:
                 lines.append("                %s) _arguments %s ;;" % (name, " ".join(args)))
-        lines += ["            esac", "            ;;", "    esac", "}", '_deckrail "$@"']
+        lines += [
+            "            esac",
+            "            ;;",
+            "    esac",
+            "}",
+            'if [ "$funcstack[1]" = "_deckrail" ]; then',
+            '    _deckrail "$@"',
+            "else",
+            "    compdef _deckrail deckrail",
+            "fi",
+        ]
         return "\n".join(lines) + "\n"
     lines = ["complete -c deckrail -f"]
     for name, help_text, options, choices in specs:
