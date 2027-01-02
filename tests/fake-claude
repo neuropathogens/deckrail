@@ -2,10 +2,11 @@
 # Stands in for Claude Code: writes a session file, then takes its status from typed lines.
 dir="$HOME/.claude/sessions"
 mkdir -p "$dir"
+started="$(date +%s)000"
 trap 'rm -f "$dir/$$.json"' EXIT
 write() {
   printf '{"pid":%s,"sessionId":"fake-%s","startedAt":%s,"cwd":"%s","kind":"interactive","entrypoint":"cli","name":"%s","nameSource":"user","status":"%s"}' \
-    "$$" "$$" "$$" "$PWD" "$(basename "$PWD")" "$1" > "$dir/$$.tmp" && mv "$dir/$$.tmp" "$dir/$$.json"
+    "$$" "$$" "$started" "$PWD" "$(basename "$PWD")" "$1" > "$dir/$$.tmp" && mv "$dir/$$.tmp" "$dir/$$.json"
 }
 write idle
 echo "args=[$*]"
