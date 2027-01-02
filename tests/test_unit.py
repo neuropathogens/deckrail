@@ -53,6 +53,7 @@ class NewSessionOptions(unittest.TestCase):
         self.addCleanup(d.cleanup)
         self.path = d.name + "/config.json"
         self.deck = sidebar.Deck(mock.Mock(), Settings(self.path))
+        self.deck.settings.values["symbols"] = "unicode"
         self.deck.open_window = mock.Mock()
         env = mock.patch.dict(os.environ, DECKRAIL_CLAUDE="/bin/claude")
         env.start()
@@ -217,15 +218,18 @@ class FolderCompletion(unittest.TestCase):
         self.assertEqual(tab, "\t")
         deck = object.__new__(sidebar.Deck)
         deck.scr, deck.draw, deck.put = screen, mock.Mock(), mock.Mock()
-        complete = mock.Mock(return_value="~/project/")
-        screen.get_wch.side_effect = [tab, "\n"]
-        self.assertEqual(deck.ask("Folder", "~/pro", complete), "~/project/")
-        complete.assert_called_once_with("~/pro")
-        screen.get_wch.side_effect = [tab, "\n"]
-        self.assertEqual(deck.ask("Name", "untouched"), "untouched")
-        screen.get_wch.side_effect = [tab, "\x1b", sidebar.curses.error("no input")]
-        self.assertIsNone(deck.ask("Folder", "~/pro", complete))
-        screen.timeout.assert_called_with(250)
+        with tempfile.TemporaryDirectory() as d:
+            deck.settings = Settings(os.path.join(d, "config.json"))
+            deck.settings.values["symbols"] = "unicode"
+            complete = mock.Mock(return_value="~/project/")
+            screen.get_wch.side_effect = [tab, "\n"]
+            self.assertEqual(deck.ask("Folder", "~/pro", complete), "~/project/")
+            complete.assert_called_once_with("~/pro")
+            screen.get_wch.side_effect = [tab, "\n"]
+            self.assertEqual(deck.ask("Name", "untouched"), "untouched")
+            screen.get_wch.side_effect = [tab, "\x1b", sidebar.curses.error("no input")]
+            self.assertIsNone(deck.ask("Folder", "~/pro", complete))
+            screen.timeout.assert_called_with(250)
 
 
 class Branching(unittest.TestCase):
@@ -324,6 +328,7 @@ class WindowsScreen(unittest.TestCase):
     def test_mouse(self):
         self.assertEqual(self.click(1), (3, wincurses.BUTTON1_PRESSED))
         self.assertIsNone(self.click(1, flags=1))                # moving with the button held
+        self.assertEqual(self.click(0, y=5), (5, wincurses.BUTTON1_RELEASED))
         self.assertIsNone(self.click(0))
         self.assertEqual(self.click(1), (3, wincurses.BUTTON1_PRESSED))
         self.assertEqual(self.click(0x00780000, flags=4)[1], wincurses.BUTTON4_PRESSED)
@@ -510,6 +515,7 @@ class Rows(unittest.TestCase):
         self.addCleanup(d.cleanup)
         self.path = d.name + "/config.json"
         self.deck = sidebar.Deck(None, Settings(self.path))
+        self.deck.settings.values["symbols"] = "unicode"
         ui = mock.patch.object(tmux, "ui")  # so that no test changes the title of a deckrail that is open
         self.ui = ui.start()
         self.addCleanup(ui.stop)
@@ -776,6 +782,46 @@ class Rows(unittest.TestCase):
             self.deck.key("\x1bn")
             new.assert_called_once_with()
             self.assertIsNone(self.deck.editing)
+
+    def test_global_find_returns_to_the_origin_on_escape(self):
+        self.refresh([window("@1", 1, active="1")], [])
+        for active in ("0", "1"):
+            with self.subTest(active=active):
+                self.ui.reset_mock()
+                self.ui.return_value.stdout = active + "\n"
+                self.deck.key("\x1b/")
+                self.assertTrue(self.deck.searching)
+                self.deck.key("a")
+                self.deck.key("\x1b")
+                self.assertFalse(self.deck.searching)
+                self.assertEqual(self.deck.search, "")
+                panes = [c.args[-1] for c in self.ui.call_args_list if c.args[0] == "select-pane"]
+                self.assertEqual(panes, ["deck:0.0", "deck:0.1"] if active == "0" else [])
+
+    def test_global_find_restarts_an_open_filter_from_a_session(self):
+        self.refresh([window("@1", 1, active="1", label="api")], [])
+        self.deck.key("/")
+        self.deck.key("a")
+        self.assertEqual(self.deck.search, "a")
+        self.ui.return_value.stdout = "0"
+        self.deck.key("\x1b/")
+        self.assertTrue(self.deck.searching)
+        self.assertEqual(self.deck.search, "")
+        self.ui.assert_called_with("select-pane", "-t", "deck:0.0")
+        self.deck.key("\x1b")
+        self.ui.assert_called_with("select-pane", "-t", "deck:0.1")
+
+    def test_global_find_opens_match(self):
+        self.refresh([window("@1", 1, active="1", label="api"), window("@2", 2, label="web")], [])
+        self.ui.return_value.stdout = "0"
+        self.deck.key("\x1b/")
+        for key in "web":
+            self.deck.key(key)
+        with mock.patch.object(tmux, "sessions") as sessions:
+            self.deck.key("\n")
+        sessions.assert_called_once_with("select-window", "-t", "@2")
+        self.ui.assert_called_with("select-pane", "-t", "deck:0.1")
+        self.assertFalse(self.deck.searching)
 
     def test_search_ignores_option_shortcuts_and_accepts_plain_digits_and_n(self):
         self.refresh([window("@1", 1, label="api-1n"), window("@2", 2, label="web")], [])
@@ -1052,6 +1098,124 @@ class Rows(unittest.TestCase):
             self.deck.key(sidebar.curses.KEY_MOUSE)
 
         activate.assert_called_once_with(row)
+
+    def drag_deck(self, *windows):
+        """A deck over a fake tmux that keeps the window order and each session's section and star."""
+        self.windows = [w.split(sidebar.SEP) for w in windows]
+        fields = {"@star": 6, "@section": 7}
+
+        def find(win):
+            return next(i for i, w in enumerate(self.windows) if w[0] == win)
+
+        def fake(*args):
+            if args[0] == "set":
+                value = "" if args[1].endswith("u") else args[5]
+                self.windows[find(args[3])][fields[args[4]]] = value
+            elif args[0] == "swap-window":
+                i, j = find(args[3]), find(args[5])
+                self.windows[i], self.windows[j] = self.windows[j], self.windows[i]
+            return mock.Mock(stdout="\n".join(sidebar.SEP.join(w) for w in self.windows))
+
+        patches = [mock.patch.object(tmux, "sessions", side_effect=fake),
+                   mock.patch.object(claude, "live_sessions", return_value={}),
+                   mock.patch.object(self.deck, "activate")]
+        _, _, self.activate = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (40, 30)
+        self.deck.refresh()
+
+    def mouse(self, button, name):
+        """Press or release on a session's or section's row; None is the blank line under the title."""
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        y = next((y for y, item in self.deck.hit.items()
+                  if item != "new" and name in (item.get("name"), item.get("header"))), 1) if name else 1
+        with mock.patch.object(sidebar.curses, "getmouse", return_value=(0, 0, y, 0, button)):
+            self.deck.key(sidebar.curses.KEY_MOUSE)
+
+    def drag(self, start, end):
+        self.mouse(sidebar.curses.BUTTON1_PRESSED, start)
+        self.mouse(sidebar.curses.BUTTON1_RELEASED, end)
+        self.deck.refresh()
+        return self.visible()
+
+    def test_click_opens_a_session_when_the_button_comes_up(self):
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, label="b"))
+        self.mouse(sidebar.curses.BUTTON1_PRESSED, "b")
+        self.activate.assert_not_called()
+        self.assertEqual(self.deck.cursor, "@2")
+        self.mouse(sidebar.curses.BUTTON1_RELEASED, "b")
+        self.assertEqual([c.args[0]["key"] for c in self.activate.call_args_list], ["@2"])
+        self.assertEqual(self.visible(), ["Sessions", "a", "b"])
+
+    def test_click_still_opens_when_the_list_moves_under_the_pointer(self):
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, label="b"))
+        self.mouse(sidebar.curses.BUTTON1_PRESSED, "b")
+        self.windows.insert(0, window("@3", 3, label="c").split(sidebar.SEP))
+        self.deck.refresh()
+        with mock.patch.object(sidebar.curses, "getmouse",
+                               return_value=(0, 0, self.deck.press[1], 0, sidebar.curses.BUTTON1_RELEASED)), \
+             mock.patch.object(self.deck, "drop") as drop:
+            with mock.patch.object(self.deck, "c", return_value=0):
+                self.deck.draw()
+            self.deck.key(sidebar.curses.KEY_MOUSE)
+        drop.assert_not_called()
+        self.assertEqual(self.activate.call_args.args[0]["key"], "@2")
+
+    def test_dragging_reorders_within_a_section(self):
+        self.drag_deck(*(window("@%d" % n, n, label=c) for n, c in enumerate("abcd", 1)))
+        self.assertEqual(self.drag("a", "c"), ["Sessions", "b", "c", "a", "d"])
+        self.assertEqual(self.drag("d", "b"), ["Sessions", "d", "b", "c", "a"])
+        self.assertEqual(self.deck.cursor, "@4")
+        self.activate.assert_not_called()
+
+    def test_dropping_on_a_section_header_moves_the_session(self):
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, section="Work", label="b"),
+                       window("@3", 3, star="1", label="c"))
+        self.assertEqual(self.drag("a", "Work"), ["Starred", "c", "Work", "a", "b"])
+        self.assertEqual(self.drag("b", "Starred"), ["Starred", "b", "c", "Work", "a"])
+        self.assertEqual(self.drag("c", "Work"), ["Starred", "b", "Work", "a", "c"])
+        self.activate.assert_not_called()
+
+    def test_dropping_on_a_session_in_another_section_takes_its_place(self):
+        self.drag_deck(window("@1", 1, section="Work", label="a"), window("@2", 2, section="Work", label="b"),
+                       window("@3", 3, label="c"), window("@4", 4, section="Work", label="d"))
+        self.assertEqual(self.drag("c", "b"), ["Work", "a", "c", "b", "d"])
+        self.assertEqual(self.drag("a", "d"), ["Work", "c", "b", "d", "a"])  # same section: after it
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, section="Work", label="b"),
+                       window("@3", 3, section="Work", label="c"))
+        self.assertEqual(self.drag("a", "c"), ["Work", "b", "a", "c"])
+
+    def test_dragging_a_selected_session_to_a_section_takes_them_all(self):
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, label="b"),
+                       window("@3", 3, section="Work", label="c"))
+        self.deck.selected = {"@1", "@2"}
+        self.assertEqual(self.drag("b", "Work"), ["Work", "a", "b", "c"])
+
+    def test_drags_that_lead_nowhere_change_nothing(self):
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, kind="shell", label="sh"),
+                       window("@3", 3, section="Work", label="b"))
+        before = self.visible()
+        for end in (None, "Sessions"):
+            self.assertEqual(self.drag("a", end), before)
+        self.assertEqual(self.drag("sh", "a"), before)
+        self.assertEqual(self.deck.msg, "Can't move it there")
+        self.assertEqual(self.drag("a", "Shells"), before)
+        self.activate.assert_not_called()
+
+    def test_a_key_or_a_release_without_a_press_cancels_the_drag(self):
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, label="b"))
+        self.mouse(sidebar.curses.BUTTON1_PRESSED, "a")
+        self.deck.key("j")
+        self.mouse(sidebar.curses.BUTTON1_RELEASED, "b")
+        self.mouse(sidebar.curses.BUTTON1_RELEASED, "a")
+        self.mouse(sidebar.curses.BUTTON1_PRESSED, "a")  # let go outside, then a drag from the session pane
+        self.ui.return_value = mock.Mock(stdout="0\n")
+        self.mouse(sidebar.curses.BUTTON1_RELEASED, "b")
+        self.assertEqual(self.visible(), ["Sessions", "a", "b"])
+        self.activate.assert_not_called()
 
     def test_mark_unread_stays_until_session_is_opened(self):
         windows = [window("@1", 1, active="1"), window("@2", 2)]
@@ -1831,7 +1995,7 @@ class OptionKeys(unittest.TestCase):
         self.deck.scr.getmaxyx.return_value = (24, 80)
 
     def test_shortcut_key_recognizes_only_forwarded_option_shortcuts(self):
-        for ch in "123456789n":
+        for ch in "123456789n/":
             with self.subTest(ch=ch):
                 self.assertEqual(sidebar.shortcut_key("\x1b" + ch), ch)
                 self.assertIsNone(sidebar.shortcut_key(ch))
@@ -1878,7 +2042,7 @@ class OptionKeys(unittest.TestCase):
             screen.timeout.assert_not_called()
 
     def test_ask_ignores_option_shortcuts_and_keeps_plain_digits_and_n(self):
-        keys = ["\x1b", "1", "a", "1", "\x1b", "9", "9", "\x1b", "n", "n", "\n"]
+        keys = ["\x1b", "/", "\x1b", "1", "a", "1", "\x1b", "9", "9", "\x1b", "n", "n", "\n"]
         self.deck.scr.get_wch.side_effect = keys
         with mock.patch.object(self.deck, "draw"), mock.patch.object(self.deck, "put"):
             self.assertEqual(self.deck.ask("Prompt"), "a19n")
@@ -2061,6 +2225,60 @@ class Status(unittest.TestCase):
 
 
 class Focus(unittest.TestCase):
+
+    def test_ghostty_focus(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "ok\n"
+            self.assertIs(
+                terminals.ghostty("/dev/ttys000"),
+                terminals.FocusResult.WINDOW_FOCUSED,
+            )
+            run.assert_called_once_with(
+                "osascript", "-e", terminals.GHOSTTY, "/dev/ttys000"
+            )
+
+    def test_ghostty_no_match(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "no\n"
+            self.assertIs(
+                terminals.ghostty("/dev/ttys999"),
+                terminals.FocusResult.NOT_FOUND,
+            )
+
+    def test_ghostty_script_failure(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run") as run:
+            run.return_value.returncode = 1
+            run.return_value.stdout = ""
+            self.assertIs(
+                terminals.ghostty("/dev/ttys000"),
+                terminals.FocusResult.NOT_FOUND,
+            )
+
+    def test_ghostty_skips_non_macos(self):
+        for platform in ("linux", "win32"):
+            with mock.patch.object(terminals.sys, "platform", platform), \
+                 mock.patch.object(terminals, "run") as run:
+                self.assertIs(
+                    terminals.ghostty("/dev/ttys000"),
+                    terminals.FocusResult.NOT_FOUND,
+                )
+                run.assert_not_called()
+
+    def test_ghostty_skips_empty_tty(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run") as run:
+            self.assertIs(
+                terminals.ghostty(""),
+                terminals.FocusResult.NOT_FOUND,
+            )
+            run.assert_not_called()
+
+
     def test_first_terminal_that_answers_wins(self):
         with mock.patch.object(terminals, "TERMINALS", [lambda t: False, lambda t: t == "/dev/x"]), \
              mock.patch.object(terminals, "external_sockets", return_value=[]):
@@ -2382,6 +2600,524 @@ class RecentFolders(unittest.TestCase):
         with mock.patch.object(deck, "open_window") as open_window:
             deck.key("f")
         open_window.assert_not_called()
+
+
+class SaveConversationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        self.config_dir = os.path.join(self.root, "claude")
+        self.project_dir = os.path.join(self.config_dir, "projects", "-tmp-app")
+        os.makedirs(self.project_dir)
+        self.cwd = os.path.join(self.root, "app")
+        os.makedirs(self.cwd)
+        self.settings_path = os.path.join(self.root, "config", "config.json")
+
+    def _write_jsonl(self, sid, lines):
+        path = os.path.join(self.project_dir, sid + ".jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            for item in lines:
+                f.write(item if isinstance(item, str) else json.dumps(item))
+                f.write("\n")
+        return path
+
+    def test_read_and_format_conversation_skips_broken_lines_and_tool_output(self):
+        sid = "sess-123"
+        path = self._write_jsonl(sid, [
+            "{not valid json",
+            "[1, 2, 3]",
+            {"type": "user", "isMeta": True, "message": {"role": "user", "content": "META_NOISE"}},
+            {
+                "type": "user",
+                "cwd": self.cwd,
+                "timestamp": "2027-01-02T10:15:30Z",
+                "message": {"role": "user", "content": "Fix this:\n```python\nprint('hi')\n```"},
+            },
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "SECRET_THINKING"},
+                        {"type": "text", "text": "Let me check the file."},
+                        {"type": "tool_use", "name": "Read", "input": {"file_path": "/secret/path"}},
+                    ],
+                },
+            },
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "1", "content": "SECRET_TOOL_OUTPUT"}],
+                },
+            },
+            {
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Done!"}]},
+            },
+        ])
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.config_dir}):
+            found = claude.find_conversation(sid)
+        self.assertEqual(found, path)
+        meta, turns = claude.read_conversation(found)
+        self.assertEqual(meta["cwd"], self.cwd)
+        md = claude.format_conversation_markdown("Fix bug", self.cwd, "2027-01-02 10:15", turns)
+        self.assertIn("# Fix bug", md)
+        self.assertIn(self.cwd, md)
+        self.assertIn("2027-01-02 10:15", md)
+        self.assertIn("```python\nprint('hi')\n```", md)
+        self.assertIn("## You", md)
+        self.assertIn("## Claude", md)
+        self.assertIn("- Tool: `Read`", md)
+        self.assertNotIn("SECRET_TOOL_OUTPUT", md)
+        self.assertNotIn("SECRET_THINKING", md)
+        self.assertNotIn("META_NOISE", md)
+        self.assertNotIn("/secret/path", md)
+
+    def test_read_conversation_filters_claude_tags_in_user_blocks(self):
+        sid = "sess-tags"
+        path = self._write_jsonl(sid, [
+            {"type": "user", "message": {"role": "user", "content": "<system-reminder>HIDDEN_REMINDER</system-reminder>"}},
+            {"type": "user", "message": {"role": "user", "content": "<task-notification>HIDDEN_TASK</task-notification>"}},
+            {"type": "user", "message": {"role": "user", "content": "<local-command-caveat>HIDDEN_CAVEAT</local-command-caveat>"}},
+            {"type": "user", "message": {"role": "user", "content": "<local-command-stdout>HIDDEN_CMD_OUT</local-command-stdout>"}},
+            {"type": "user", "message": {"role": "user", "content": "<bash-stdout>HIDDEN_BASH_OUT</bash-stdout>"}},
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "<system-reminder>BLOCK_REMINDER</system-reminder>"},
+                        {"type": "text", "text": "<div>Why is this misaligned?</div>"},
+                    ],
+                },
+            },
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "<command-name>/compact</command-name>\n<command-message>compact</command-message>",
+                },
+            },
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "<command-message>review</command-message>\n<command-name>/review</command-name>",
+                },
+            },
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "<bash-input>git status</bash-input>",
+                },
+            },
+        ])
+        _, turns = claude.read_conversation(path)
+        md = claude.format_conversation_markdown("Tags", self.cwd, "2027-01-02 10:15", turns)
+        for hidden in (
+            "HIDDEN_REMINDER",
+            "HIDDEN_TASK",
+            "HIDDEN_CAVEAT",
+            "HIDDEN_CMD_OUT",
+            "HIDDEN_BASH_OUT",
+            "BLOCK_REMINDER",
+        ):
+            self.assertNotIn(hidden, md)
+        self.assertIn("<div>Why is this misaligned?</div>", md)
+        self.assertIn("/compact", md)
+        self.assertIn("/review", md)
+        self.assertIn("git status", md)
+
+    def test_sidebar_save_missing_and_existing_file(self):
+        deck = sidebar.Deck(mock.Mock(), Settings(self.settings_path))
+        deck.nav = [
+            {"key": "@1", "name": "My Session", "cwd": self.cwd, "sid": "missing-sid", "kind": "claude"},
+            {"key": "@2", "name": "shell", "cwd": self.cwd, "sid": None, "kind": "shell"},
+        ]
+        deck.cursor = "@2"
+        deck.key("S")
+        self.assertEqual(deck.msg, "Shells have no conversation")
+
+        deck.cursor = "@1"
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.config_dir}):
+            deck.key("S")
+        self.assertEqual(deck.msg, "Conversation not found")
+
+        sid = "existing-sid"
+        self._write_jsonl(sid, [{
+            "type": "user",
+            "cwd": self.cwd,
+            "timestamp": "2027-01-02T10:15:30Z",
+            "message": {"role": "user", "content": "Hello Claude"},
+        }])
+        deck.nav[0]["sid"] = sid
+        out_path = os.path.join(self.cwd, "My-Session.md")
+
+        # First save succeeds and creates a 0o600 file.
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.config_dir}), \
+             mock.patch.object(deck, "ask", return_value=out_path) as ask:
+            deck.key("S")
+        self.assertEqual(ask.call_args.args[0], "Save as")
+        self.assertTrue(ask.call_args.args[1].endswith("My-Session.md"))
+        self.assertTrue(os.path.isfile(out_path))
+        self.assertIn("Saved to", deck.msg)
+        if os.name == "posix":
+            self.assertEqual(os.stat(out_path).st_mode & 0o777, 0o600)
+
+        # Existing file: declining overwrite leaves original contents intact.
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write("KEEP ME")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.config_dir}), \
+             mock.patch.object(deck, "ask", side_effect=[out_path, "n"]):
+            deck.key("S")
+        self.assertEqual(deck.msg, "Not saved")
+        with open(out_path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "KEEP ME")
+
+        # Existing file: confirming overwrite replaces it.
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.config_dir}), \
+             mock.patch.object(deck, "ask", side_effect=[out_path, "y"]):
+            deck.key("S")
+        self.assertIn("Saved to", deck.msg)
+        with open(out_path, encoding="utf-8") as f:
+            self.assertIn("Hello Claude", f.read())
+
+    def test_help_mentions_save_key(self):
+        lines = [line for _, group in sidebar.HELP for line in group]
+        self.assertTrue(any("S " in line and "save" in line.lower() for line in lines))
+
+
+class PlainSymbols(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.root = d.name
+        self.path = os.path.join(d.name, "config.json")
+        self.deck = sidebar.Deck(None, Settings(self.path))
+        self.deck.settings.values["symbols"] = "plain"
+        ui = mock.patch.object(tmux, "ui")  # never retitle a deckrail that is open
+        ui.start()
+        self.addCleanup(ui.stop)
+
+    def row(self, key, status="idle", kind="claude", name=None, section="Sessions", **extra):
+        r = dict(key=key, win=key, name=name if name is not None else "session " + key,
+                 section=section, custom="", status=status, active=False, kind=kind, star=False,
+                 mark="", cwd="/tmp/project", branch="", sid="sid-" + key)
+        r.update(extra)
+        return r
+
+    def calls(self):
+        return [(c.args[0], c.args[1], c.args[2]) for c in self.deck.scr.addstr.call_args_list]
+
+    def draw(self, height=30, width=30):
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (height, width)
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        calls = self.calls()
+        grid = [[" "] * width for _ in range(height)]
+        for y, x, text in calls:
+            self.assertTrue(text.isascii(), "deckrail drew non-ASCII text: %r" % text)
+            self.assertLessEqual(x + sidebar.width(text), width, "text overflows the row: %r" % text)
+            for i, ch in enumerate(text):
+                if 0 <= y < height and x + i < width:
+                    grid[y][x + i] = ch
+        return "\n".join("".join(line).rstrip() for line in grid)
+
+    def test_setting_default_validation_and_saved_values(self):
+        from deckrail.settings import DEFAULTS, valid
+        self.assertEqual(DEFAULTS["symbols"], "unicode")
+        for value in ("unicode", "plain"):
+            self.assertTrue(valid("symbols", value))
+        for value in ("Plain", "ascii", "", None, True, 1):
+            self.assertFalse(valid("symbols", value))
+
+        self.deck.settings["symbols"] = "plain"
+        self.assertEqual(Settings(self.path)["symbols"], "plain")
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"symbols": "bogus"}, f)
+        settings = Settings(self.path)
+        self.assertEqual(settings["symbols"], "unicode")
+        self.assertIn("symbols", settings.warning)
+
+    def test_utf8_terminal_reads_locale_environment(self):
+        clean = {k: v for k, v in os.environ.items() if k not in ("LC_ALL", "LC_CTYPE", "LANG")}
+        cases = [
+            ({"LANG": "en_US.UTF-8"}, True),
+            ({"LANG": "C.UTF-8"}, True),
+            ({"LC_ALL": "en_US.utf8"}, True),
+            ({"LC_ALL": "C", "LANG": "en_US.UTF-8"}, False),
+            ({"LC_ALL": "POSIX"}, False),
+            # LC_CTYPE=C.UTF-8 here is Python's own PEP 538 coercion from LANG=C.
+            ({"LANG": "C", "LC_CTYPE": "C.UTF-8"}, False),
+            ({"LANG": "POSIX", "LC_CTYPE": "C.UTF-8"}, False),
+            ({"LC_CTYPE": "de_DE.ISO-8859-1", "LANG": "en_US.UTF-8"}, False),
+            ({"LC_CTYPE": "en_US.UTF-8", "LANG": "C"}, True),
+        ]
+        with mock.patch.object(tmux, "WINDOWS", False):
+            for extra, expected in cases:
+                with self.subTest(env=extra), \
+                        mock.patch.dict(os.environ, dict(clean, **extra), clear=True):
+                    self.assertEqual(sidebar.utf8_terminal(), expected)
+            for encoding, expected in (("cp1252", False), ("UTF-8", True), ("utf-8", True)):
+                with mock.patch.dict(os.environ, clean, clear=True), \
+                        mock.patch.object(sidebar.locale, "getpreferredencoding", return_value=encoding), \
+                        mock.patch.object(sys, "flags", mock.Mock(utf8_mode=0)):
+                    self.assertEqual(sidebar.utf8_terminal(), expected)
+            with mock.patch.dict(os.environ, clean, clear=True), \
+                    mock.patch.object(sys, "flags", mock.Mock(utf8_mode=1)):
+                self.assertTrue(sidebar.utf8_terminal())
+
+    def test_windows_uses_plain_only_when_chosen(self):
+        clean = {k: v for k, v in os.environ.items() if k not in ("LC_ALL", "LC_CTYPE", "LANG")}
+        with mock.patch.object(tmux, "WINDOWS", True), \
+                mock.patch.dict(os.environ, clean, clear=True), \
+                mock.patch.object(sidebar.locale, "getpreferredencoding", return_value="cp1252"), \
+                mock.patch.object(sys, "flags", mock.Mock(utf8_mode=0)):
+            self.assertTrue(sidebar.utf8_terminal())
+            settings = Settings(os.path.join(self.root, "windows.json"))
+            deck = sidebar.Deck(None, settings)
+            self.assertFalse(deck.plain_symbols())
+            self.assertEqual(deck.value("symbols"), "Unicode")
+            deck.settings["symbols"] = "plain"
+            self.assertTrue(deck.plain_symbols())
+            self.assertEqual(deck.value("symbols"), "Plain")
+
+    def test_non_utf8_terminal_uses_plain_unless_user_chose(self):
+        with mock.patch.object(tmux, "WINDOWS", False), \
+                mock.patch.dict(os.environ, {"LC_ALL": "C"}, clear=False):
+            settings = Settings(os.path.join(self.root, "auto.json"))
+            deck = sidebar.Deck(None, settings)
+            self.assertTrue(deck.plain_symbols())
+            self.assertEqual(deck.value("symbols"), "Plain")
+
+            # Choosing Unicode explicitly wins over the non-UTF-8 terminal, and persists.
+            deck.settings["symbols"] = "unicode"
+            self.assertFalse(deck.plain_symbols())
+            self.assertEqual(deck.value("symbols"), "Unicode")
+            reopened = sidebar.Deck(None, Settings(settings.path))
+            self.assertFalse(reopened.plain_symbols())
+
+            # Invalid saved values are ignored like an unset choice.
+            with open(settings.path, "w", encoding="utf-8") as f:
+                json.dump({"symbols": "invalid"}, f)
+            self.assertTrue(sidebar.Deck(None, Settings(settings.path)).plain_symbols())
+
+        with mock.patch.dict(os.environ, {"LC_ALL": "en_US.UTF-8"}, clear=False):
+            settings = Settings(os.path.join(self.root, "utf8.json"))
+            deck = sidebar.Deck(None, settings)
+            self.assertFalse(deck.plain_symbols())
+            self.assertEqual(deck.value("symbols"), "Unicode")
+            deck.settings["symbols"] = "plain"
+            self.assertTrue(deck.plain_symbols())
+            self.assertEqual(deck.value("symbols"), "Plain")
+
+    def test_plain_badges_are_distinct_ascii_characters(self):
+        self.deck.unread = {"@4"}
+        cases = {
+            "working": (self.row("@1", status="busy"), "*"),
+            "waiting": (self.row("@2", status="waiting"), "!"),
+            "exited": (self.row("@3", status="exited"), "x"),
+            "unread": (self.row("@4", status="idle"), "+"),
+            "shell_status": (self.row("@5", status="shell"), "~"),
+            "idle_shell": (self.row("@6", status="", kind="shell"), "$"),
+            "idle": (self.row("@7", status="idle"), "o"),
+        }
+        marks = {}
+        for name, (row, expected) in cases.items():
+            sym, _ = self.deck.badge(row)
+            self.assertEqual(sym, expected, name)
+            self.assertTrue(sym.isascii() and sym.isprintable())
+            marks[name] = sym
+        self.assertEqual(self.deck.badge(self.row("@8", status="blocked"))[0], "!")
+        self.assertEqual(len(set(marks.values())), len(marks), "statuses share a plain mark: %r" % marks)
+
+        # Marks set by the user stay as typed; color marks get a plain dot.
+        self.assertEqual(self.deck.mark_display("🔥")[0], "🔥")
+        self.assertTrue(self.deck.mark_display("red")[0].isascii())
+
+        self.deck.settings["symbols"] = "unicode"
+        self.assertEqual(self.deck.badge(cases["exited"][0])[0], "×")
+        self.assertEqual(self.deck.badge(cases["idle"][0])[0], "○")
+
+    def test_plain_draws_rows_headers_selection_marks_and_hints(self):
+        rows = [
+            self.row("@1", status="busy", star=True, section="Starred", mark="red",
+                     name="A very long working session name that must be shortened"),
+            self.row("@2", status="waiting", section="Work", custom="Work"),
+            self.row("@3", status="blocked", section="Work", custom="Work"),
+            self.row("@4", status="idle", branch="feature/plain-symbols", mark="blue"),
+            self.row("@5", status="exited"),
+            self.row("@6", status="", kind="shell", section="Shells"),
+            self.row("@7", status="shell", section="Shells"),
+            self.row("@8", status="busy", section="Background", job="job-1"),
+            self.row("@9", status="idle", section="Other windows", win=""),
+        ]
+        self.deck.rows = rows
+        self.deck.sections = sidebar.ordered(list(dict.fromkeys(r["section"] for r in rows)), [])
+        self.deck.unread = {"@4"}
+        self.deck.selected = {"@5"}
+        self.deck.waiting_since = {"@2": time.monotonic() - 75}
+        self.deck.settings["collapsed"] = ["Work"]  # needs-you rows still show under it
+        self.deck.settings["branch"] = True
+        self.deck.settings["permissions"] = "edits"
+        self.deck.say("Marked unread")
+        self.deck.arrange()
+
+        text = self.draw(44, 30)
+        for needle in ("v Starred", "> Work", "v Sessions", "v Shells", "v Background",
+                       "v Other windows", "feature/plain-symbols", "Marked unread", "(edits)",
+                       sidebar.PLAIN_HINTS[0], sidebar.PLAIN_HINTS[-1]):
+            self.assertIn(needle, text)
+        for hint in sidebar.PLAIN_HINTS:
+            self.assertTrue(hint.isascii())
+            self.assertLessEqual(sidebar.width(" " + hint), 29)
+
+        # Selected rows and section arrows use plain ASCII markers.
+        selected_lines = [line for line in text.splitlines() if line.startswith(">")]
+        self.assertTrue(any("session @5" in line for line in selected_lines), text)
+        collapsed = {i["header"]: i["closed"] for i in self.deck.nav if "header" in i}
+        self.assertTrue(collapsed["Work"])
+        self.assertFalse(collapsed["Sessions"])
+
+        # Branch/detail matches cut with a plain '.', not an ellipsis.
+        self.deck.search = "needle"
+        self.deck.searching = True
+        self.deck.rows = [self.row("@20", name="short", cwd="/" + "a" * 40 + "/needle/" + "b" * 40)]
+        self.deck.sections = ["Sessions"]
+        self.deck.arrange()
+        text = self.draw(40, 30)
+        self.assertIn(".", text)
+        self.assertIn("folder: ", text)
+
+        # Names and marks typed by the user are left alone, even when non-ASCII.
+        self.deck.search = ""
+        self.deck.searching = False
+        self.deck.rows = [self.row("@21", name="café 日本語", mark="🔥")]
+        self.deck.arrange()
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (20, 30)
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        drawn = "".join(t for _y, _x, t in self.calls())
+        self.assertIn("café", drawn)
+        self.assertIn("🔥", drawn)
+        plain_row = self.deck.nav[1]
+        self.assertTrue(self.deck.badge(plain_row)[0].isascii())
+
+    def test_plain_settings_screen_and_symbols_switching(self):
+        self.assertEqual(sidebar.SETTINGS[-1], ("symbols", "Symbols"))
+        self.assertEqual([label for _, label in sidebar.SETTINGS[:6]],
+                         ["Name", "Theme", "New session permissions", "Width", "Key hints", "Git branch"])
+        names = [name for name, _ in sidebar.SETTINGS]
+        sym_index = names.index("symbols")
+        self.deck.editing = sym_index
+        self.deck.settings["permissions"] = "never-ask"
+        text = self.draw(30, 30)
+        self.assertIn("Symbols", text)
+        self.assertIn("< Plain >", text)
+        self.assertIn("j/k choose  h/l change", text)
+        self.assertIn("esc done", text)
+
+        # Every settings row, including each permission note, is ASCII.
+        for permission in PERMISSIONS:
+            self.deck.settings["permissions"] = permission
+            for i in range(len(sidebar.SETTINGS)):
+                with self.subTest(permission=permission, setting=sidebar.SETTINGS[i][0]):
+                    self.deck.editing = i
+                    text = self.draw(32, 30)
+                    self.assertIn(sidebar.SETTINGS[i][1], text)
+                    self.assertIn(self.deck.value(sidebar.SETTINGS[i][0]), text)
+
+        # Switching Unicode <-> Plain updates both the marks and the value label at once.
+        self.deck.editing = sym_index
+        self.deck.settings["permissions"] = "default"
+        self.deck.settings_key("l")
+        self.assertEqual(self.deck.settings["symbols"], "unicode")
+        self.assertEqual(self.deck.value("symbols"), "Unicode")
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (30, 30)
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        self.assertIn("‹ Unicode ›", "".join(t for _y, _x, t in self.calls()))
+
+        self.deck.settings_key("h")
+        self.assertEqual(self.deck.settings["symbols"], "plain")
+        self.assertEqual(self.deck.value("symbols"), "Plain")
+        self.assertEqual(Settings(self.path)["symbols"], "plain")
+
+    def test_plain_new_session_options_screen(self):
+        self.deck.options = {"model": "default", "permissions": "auto"}
+        for row, shown in ((0, "Claude's default"), (1, "Auto")):
+            self.deck.option_row = row
+            text = self.draw(24, 30)
+            self.assertIn("< %s >" % shown, text)
+            self.assertIn("Enter start  esc cancel", text)
+            self.assertIn("j/k choose  h/l change", text)
+
+    def test_plain_help_screen_scrolled_and_unscrolled(self):
+        total = sum(1 + len(lines) for _, lines in sidebar.PLAIN_HELP)
+        height = 12
+        limit = max(0, total - (height - 1))
+        self.assertGreater(limit, 0)
+        seen = set()
+        for top in range(limit + 1):
+            self.deck.help_top = top
+            text = self.draw(height, 24)
+            self.assertIn("Esc back  j/k scroll", text.splitlines()[0])
+            seen.update(line.strip() for line in text.splitlines()[1:] if line.strip())
+        for title, lines in sidebar.PLAIN_HELP:
+            self.assertIn(title, seen)
+            for line in lines:
+                self.assertTrue(line.isascii())
+                self.assertIn(line, seen)
+
+        # When everything fits, the bar says Esc closes help; one-row panes still work.
+        self.deck.help_top = 0
+        self.assertIn("Esc closes help", self.draw(60, 30).splitlines()[0])
+        self.draw(1, 24)
+
+    def test_plain_prompts_and_folder_picker_are_ascii(self):
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (24, 30)
+        self.deck.scr.get_wch.side_effect = ["\n"]
+        with mock.patch.object(self.deck, "c", return_value=0):
+            answer = self.deck.ask("Rename session", "x" * 60)
+        self.assertEqual(answer, "x" * 60)
+        drawn = self.calls()
+        for _y, _x, text in drawn:
+            self.assertTrue(text.isascii())
+        bottom = "".join(t for y, _x, t in drawn if y == 23)
+        self.assertIn("> ", bottom)
+        self.assertIn("|", bottom)
+
+        long_dir = os.path.join(self.root, "nested" * 12)
+        with mock.patch.object(folders, "load", return_value=[long_dir]):
+            self.deck.scr = mock.Mock()
+            self.deck.scr.getmaxyx.return_value = (20, 30)
+            self.deck.scr.get_wch.side_effect = ["\n"]
+            with mock.patch.object(self.deck, "c", return_value=0):
+                picked = self.deck.pick_folder()
+            self.assertEqual(picked, long_dir)
+            drawn = self.calls()
+            for _y, _x, text in drawn:
+                self.assertTrue(text.isascii())
+            self.assertTrue(any("Up/Dn pick  Tab complete" in t for _y, _x, t in drawn))
+            self.assertTrue(any(t.startswith(" .") for _y, _x, t in drawn))
+
+        with mock.patch.object(folders, "load", return_value=[]):
+            self.deck.scr = mock.Mock()
+            self.deck.scr.getmaxyx.return_value = (20, 30)
+            self.deck.scr.get_wch.side_effect = ["\x1b", sidebar.curses.error("no input")]
+            with mock.patch.object(self.deck, "c", return_value=0):
+                self.assertIsNone(self.deck.pick_folder())
+            drawn = self.calls()
+            for _y, _x, text in drawn:
+                self.assertTrue(text.isascii())
+            self.assertTrue(any("Start in which folder? Tab" in t for _y, _x, t in drawn))
 
 
 if __name__ == "__main__":

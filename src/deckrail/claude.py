@@ -4,11 +4,14 @@ Claude Code writes one JSON file per running process to ~/.claude/sessions.
 That format is internal and undocumented, so every field is optional here and
 unreadable files are skipped.
 """
+from datetime import datetime
 import glob
 import json
 import operator
 import os
+import re
 import shutil
+import tempfile
 
 from deckrail import tmux, windows
 from deckrail.tmux import WINDOWS, program, run
@@ -126,3 +129,195 @@ def discover(processes):
         elif job not in jobs:
             extra.append(dict(section="Background", name=name, session=s, job=job))
     return attached, extra
+
+
+def find_conversation(session_id):
+    """Return the .jsonl path for session_id under config_dir()/projects, or None."""
+    if not isinstance(session_id, str) or not session_id or "\0" in session_id:
+        return None
+    if os.path.basename(session_id) != session_id or session_id in (".", ".."):
+        return None
+    projects_dir = os.path.join(config_dir(), "projects")
+    try:
+        entries = list(os.scandir(projects_dir))
+    except OSError:
+        return None
+    filename = session_id + ".jsonl"
+    for entry in entries:
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
+            continue
+        candidate = os.path.join(entry.path, filename)
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+_HIDDEN_USER_TAG_RE = re.compile(
+    r"^\s*<(?:system-reminder|task-notification|local-command-caveat|local-command-stdout|bash-stdout)(?:\s[^>]*)?>"
+)
+_COMMAND_MESSAGE_TAG_RE = re.compile(
+    r"^\s*<command-message(?:\s[^>]*)?>.*?</command-message>\s*",
+    re.DOTALL,
+)
+_USER_COMMAND_TAG_RE = re.compile(
+    r"^\s*<(command-name|bash-input)(?:\s[^>]*)?>(.*?)</\1>",
+    re.DOTALL,
+)
+
+
+def _clean_user_text(text):
+    """Filter out Claude Code internal or output tags from a user text block."""
+    if _HIDDEN_USER_TAG_RE.match(text):
+        return None
+    stripped = _COMMAND_MESSAGE_TAG_RE.sub("", text, count=1)
+    if stripped != text:
+        text = stripped
+        if not text.strip():
+            return None
+    m = _USER_COMMAND_TAG_RE.match(text)
+    if m:
+        cmd = m.group(2).strip()
+        return cmd or None
+    return text
+
+
+def _parse_blocks(content, role="user"):
+    def keep_text(text):
+        if not isinstance(text, str) or not text.strip():
+            return None
+        if role == "user":
+            text = _clean_user_text(text)
+            if not text or not text.strip():
+                return None
+        return text
+
+    if isinstance(content, str):
+        text = keep_text(content)
+        return [("text", text)] if text else []
+    if not isinstance(content, list):
+        return []
+    blocks = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        btype = item.get("type")
+        if btype == "text":
+            text = keep_text(item.get("text"))
+            if text:
+                blocks.append(("text", text))
+        elif btype == "tool_use":
+            name = item.get("name")
+            if isinstance(name, str) and name.strip():
+                blocks.append(("tool", " ".join(name.split())))
+    return blocks
+
+
+def read_conversation(path):
+    """Read a Claude Code .jsonl conversation file, skipping unexpected or broken lines.
+
+    Returns (metadata, turns) or None if the file cannot be read.
+    """
+    meta = {"cwd": None, "timestamp": None}
+    turns = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict) or obj.get("isMeta") is True:
+                    continue
+                if meta["cwd"] is None and isinstance(obj.get("cwd"), str) and obj["cwd"]:
+                    meta["cwd"] = obj["cwd"]
+                if meta["timestamp"] is None and isinstance(obj.get("timestamp"), str) and obj["timestamp"]:
+                    meta["timestamp"] = obj["timestamp"]
+                msg = obj.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                role = msg.get("role") or obj.get("type")
+                if role not in ("user", "assistant"):
+                    continue
+                blocks = _parse_blocks(msg.get("content"), role)
+                if not blocks:
+                    continue
+                if turns and turns[-1][0] == role:
+                    turns[-1][1].extend(blocks)
+                else:
+                    turns.append((role, blocks))
+    except OSError:
+        return None
+    return meta, turns
+
+
+def format_date(timestamp, path=None):
+    """Format an ISO timestamp or file mtime as YYYY-MM-DD HH:MM."""
+    if isinstance(timestamp, str) and timestamp.strip():
+        ts = timestamp.strip()
+        if ts.endswith("Z"):
+            ts = ts[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(ts)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone()
+            return dt.strftime("%Y-%m-%d %H:%M")
+        except ValueError:
+            pass
+    if path:
+        try:
+            return datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%d %H:%M")
+        except OSError:
+            pass
+    return "Unknown"
+
+
+def suggest_filename(name):
+    """Return a safe .md filename derived from a session name."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name or "").strip(".-")
+    return (slug or "conversation") + ".md"
+
+
+def format_conversation_markdown(name, cwd, date_str, turns):
+    """Format a parsed conversation as Markdown without tool outputs."""
+    lines = [
+        "# " + (name or "Conversation"),
+        "",
+        "- **Folder:** `" + (cwd or "Unknown") + "`",
+        "- **Date:** " + (date_str or "Unknown"),
+    ]
+    for role, blocks in turns:
+        heading = "## You" if role == "user" else "## Claude"
+        lines.extend(["", heading, ""])
+        for kind, value in blocks:
+            if kind == "text":
+                lines.append(value.rstrip())
+                lines.append("")
+            elif kind == "tool":
+                lines.append("- Tool: `" + value + "`")
+                lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_private_file(target, content):
+    """Write content to target atomically with user-only permissions (0o600)."""
+    parent = os.path.dirname(os.path.abspath(target))
+    try:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        f = tempfile.NamedTemporaryFile(dir=parent, mode="w", encoding="utf-8", delete=False)
+        try:
+            with f:
+                f.write(content)
+            os.chmod(f.name, 0o600)
+            os.replace(f.name, target)
+        finally:
+            if os.path.exists(f.name):
+                os.unlink(f.name)
+        return True
+    except OSError:
+        return False

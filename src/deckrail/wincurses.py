@@ -10,7 +10,8 @@ from ctypes import wintypes
 
 KEY_DOWN, KEY_UP, KEY_LEFT, KEY_RIGHT, KEY_BACKSPACE, KEY_ENTER, KEY_MOUSE, KEY_RESIZE = (
     258, 259, 260, 261, 263, 343, 409, 410)
-BUTTON1_PRESSED, BUTTON1_CLICKED, BUTTON4_PRESSED, BUTTON5_PRESSED = 2, 4, 1 << 16, 1 << 21
+BUTTON1_RELEASED, BUTTON1_PRESSED, BUTTON1_CLICKED = 1, 2, 4
+BUTTON4_PRESSED, BUTTON5_PRESSED = 1 << 16, 1 << 21
 ALL_MOUSE_EVENTS = (1 << 28) - 1
 A_REVERSE, A_BOLD = 1 << 18, 1 << 21
 COLORS = 256
@@ -167,11 +168,14 @@ class Screen:
             return KEY_RESIZE
         if record.type == MOUSE_EVENT:
             e = record.event.mouse
-            pressed, self.buttons = e.buttons & ~self.buttons & 1, e.buttons & 0xffff
+            pressed, released = e.buttons & ~self.buttons & 1, self.buttons & ~e.buttons & 1
+            self.buttons = e.buttons & 0xffff
             if e.flags & WHEEL:
                 button = BUTTON5_PRESSED if e.buttons & 0x80000000 else BUTTON4_PRESSED
             elif pressed:
                 button = BUTTON1_PRESSED
+            elif released:
+                button = BUTTON1_RELEASED
             else:
                 return None
             mouse = 0, e.x, e.y, 0, button
