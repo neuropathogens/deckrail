@@ -61,6 +61,10 @@ The Windows version is new. It is tested automatically with a stand-in for Claud
 
 ## Keys
 
+In the sidebar, press `o` to open the selected session's folder in the file
+manager. To use an editor instead, set `"folder_opener": ["code"]` in
+`config.json`. The folder is passed as a separate argument.
+
 From anywhere:
 
 | Key | Action |
