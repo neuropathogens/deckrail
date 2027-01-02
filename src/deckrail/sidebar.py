@@ -47,12 +47,13 @@ HELP = [
         "↑/k ↓/j select  w next", "Enter open  1-9 switch", "Space select/toggle",
         "b copy c mark r resume", "n new  d same  f pick", "N pick model  s shell",
         "e name x close t note", "* star  u mark unread", "m section  i bring in",
+        "On section: x m u all",
         "J/K move down/up", "Esc clear / to session", ", settings   / search",
         "q quit  S save v split",
     ]),
     ("Settings", [
-        "↑/k ↓/j  select", "←/h →/l  change",
-        "Enter/Space change", "Esc or , or q  back",
+        "↑/k ↓/j  select", "←/h →/l Space change",
+        "Esc or , or q  back",
     ]),
 ]
 if tmux.WINDOWS:
@@ -737,9 +738,26 @@ class Deck:
                 self.option(r, "@section", "" if name in BUILT_IN else name)
                 self.option(r, "@star", "")
 
-    def close_sessions(self, rows):
+    def section_key(self, name, c):
+        """Close, move or mark as read every session in a section, or those the filter shows."""
+        rows = [r for r in self.rows if r["section"] == name and self.search_match(r)]
+        if c == "u":
+            unread = {r["key"] for r in rows} & self.unread
+            self.unread -= unread
+            self.manual_unread -= unread
+            self.arrange()  # a collapsed section hides the sessions that were only shown as unread
+            return self.say("Marked %d as read" % len(unread) if unread else "Nothing unread here")
+        rows = [r for r in rows if r["win"]]
+        if not rows:
+            self.say("Only sessions opened here")
+        elif c == "m":
+            self.move_to_section(rows)
+        else:
+            self.close_sessions(rows, section=name)
+
+    def close_sessions(self, rows, section=None):
         rows = [rows] if isinstance(rows, dict) else rows
-        if len(rows) == 1 and not self.selected:
+        if len(rows) == 1 and not self.selected and section is None:
             busy = "It's still working. " if rows[0]["status"] in WORKING else ""
             prompt = busy + "Close? y/n"
         else:
@@ -748,6 +766,8 @@ class Deck:
                 prompt = "Close %d (%d working)? y/n" % (len(rows), working)
             else:
                 prompt = "Close %d session%s? y/n" % (len(rows), "" if len(rows) == 1 else "s")
+        if section is not None:  # on its own line, so that a long name can't push the question out of view
+            prompt = "All in " + section + "\n" + prompt
         if not (self.ask(prompt) or "").lower().startswith("y"):
             return
         changed = False
@@ -998,13 +1018,15 @@ class Deck:
                 self.say("Can't focus that window")
 
     def ask(self, prompt, text="", complete=None):
-        """One-line input at the bottom. Returns None when cancelled."""
+        """One-line input at the bottom, under a prompt of one or more lines. Returns None when cancelled."""
         self.scr.timeout(-1)
         try:
             while True:
                 h, w = self.scr.getmaxyx()
                 self.draw()
-                self.put(h - 2, 0, self.fit(" " + prompt, w - 1), curses.A_BOLD)
+                lines = prompt.split("\n")
+                for n, line in enumerate(lines):
+                    self.put(h - 1 - len(lines) + n, 0, self.fit(" " + line, w - 1), curses.A_BOLD)
                 shown = text
                 while width(shown) > w - 5:
                     shown = shown[1:]
@@ -1237,7 +1259,9 @@ class Deck:
                 self.close_sessions(targets)
         elif r and "header" in r and c == "e":
             self.rename_section(r["header"])
-        elif r and "header" in r and isinstance(c, str) and c in "x*mdcbtvSi":
+        elif r and "header" in r and c in ("x", "m", "u"):
+            self.section_key(r["header"], c)
+        elif r and "header" in r and isinstance(c, str) and c in "*dcbtvSi":
             self.say("Choose a session first")
         elif c in ("*", "m", "c", "t") and r:
             if not r["win"]:

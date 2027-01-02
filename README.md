@@ -94,6 +94,7 @@ In the sidebar:
 | `J` `K` | move the session or section down / up |
 | `Space` | select or unselect a session (`x`, `*` and `m` act on all selected; `Esc` clears) |
 | `Enter` or `Space` on a section | collapse or expand it |
+| `x` / `m` / `u` on a section | close all its sessions / move them to another section / mark them as read. Sessions deckrail didn't open are never closed or moved. |
 | `,` | settings (including Git branch display) |
 | `/` | filter by name, folder (`~` for home) or visible Git branch; Enter prefers a name match, ↑/↓ choose, Esc clears |
 | `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |
