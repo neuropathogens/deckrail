@@ -61,10 +61,6 @@ The Windows version is new. It is tested automatically with a stand-in for Claud
 
 ## Keys
 
-In the sidebar, press `o` to open the selected session's folder in the file
-manager. To use an editor instead, set `"folder_opener": ["code"]` in
-`config.json`. The folder is passed as a separate argument.
-
 From anywhere:
 
 | Key | Action |
@@ -88,6 +84,7 @@ In the sidebar:
 | `S` | save the selected conversation as a Markdown file |
 | `r` | resume an earlier session |
 | `i` | bring in a session from **Other windows** |
+| `o` | open the selected session's folder in the file manager |
 | `s` | open a shell |
 | `e` / `x` | rename / close |
 | `w` | open the next session waiting for you, or else unread |
@@ -128,6 +125,8 @@ permissions are clearly marked.
 ## Make it yours
 
 Press `,` to change the name at the top, theme, width, key hints, Git branch display, symbols, and the permissions new sessions start with. Collapsed sections still show sessions that need you.
+
+To open a session's folder in an editor, set `"folder_opener": ["code"]` in `config.json`.
 
 **Symbols** defaults to `Unicode`, which uses marks like `⠹`, `●` and `○`. Choose `Plain` (or set `"symbols": "plain"` in `config.json`) to use only ordinary keyboard characters: `*` for working, `!` for waiting for you, `+` for finished since you last looked, `o` for idle, `x` for exited with an error, `$` for a shell and `~` for a shell's status. Every status keeps its own character, so you never need color to tell them apart. Section arrows (`>` closed, `v` open), the selected marker (`>`), truncation (`.`), colored marks (`*`), prompts, key hints, the settings screen and `?` help use plain ASCII too. If your terminal isn't set to UTF-8, `Plain` is used automatically unless you chose `Unicode` or `Plain` yourself. On Windows, deckrail only uses `Plain` when you choose it. Emoji or other marks you set on a session are shown as you typed them.
 

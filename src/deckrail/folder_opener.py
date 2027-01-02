@@ -25,11 +25,17 @@ def launch(folder, custom, report):
         executable = shutil.which(args[0])
         if not executable:
             return report("Folder opener not found: " + args[0])
+        cwd = None
+        if sys.platform == "win32" and custom:
+            # Keep the path out of cmd.exe's arguments when the executable is a .cmd file.
+            args = [*custom, "."]
+            cwd = folder
         try:
-            proc = subprocess.Popen([executable, *args[1:]], stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen([executable, *args[1:]], cwd=cwd, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                if proc.wait(timeout=10):
+                result = proc.wait(timeout=10)
+                if result and not (sys.platform == "win32" and not custom):
                     report("Could not open folder")
             except subprocess.TimeoutExpired:
                 pass  # Editors can stay open after accepting the folder.
