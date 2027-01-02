@@ -100,7 +100,9 @@ You can also click a row, section or setting. On macOS, `⌥` has to act as Meta
 
 ## Make it yours
 
-Press `,` to change the name at the top, theme, width, key hints, Git branch display, and the permissions new sessions start with. Collapsed sections still show sessions that need you.
+Press `,` to change the name at the top, theme, width, key hints, Git branch display, symbols, and the permissions new sessions start with. Collapsed sections still show sessions that need you.
+
+**Symbols** defaults to `Unicode`, which uses marks like `⠹`, `●` and `○`. Choose `Plain` (or set `"symbols": "plain"` in `config.json`) to use only ordinary keyboard characters: `*` for working, `!` for waiting for you, `+` for finished since you last looked, `o` for idle, `x` for exited with an error, `$` for a shell and `~` for a shell's status. Every status keeps its own character, so you never need color to tell them apart. Section arrows (`>` closed, `v` open), the selected marker (`>`), truncation (`.`), colored marks (`*`), prompts, key hints, the settings screen and `?` help use plain ASCII too. If your terminal isn't set to UTF-8, `Plain` is used automatically unless you chose `Unicode` or `Plain` yourself. Emoji or other marks you set on a session are shown as you typed them.
 
 **The terminal title** shows how many sessions need you, such as `(2) deckrail`, so you can tell even when the window is behind others.
 

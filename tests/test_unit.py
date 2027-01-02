@@ -53,6 +53,7 @@ class NewSessionOptions(unittest.TestCase):
         self.addCleanup(d.cleanup)
         self.path = d.name + "/config.json"
         self.deck = sidebar.Deck(mock.Mock(), Settings(self.path))
+        self.deck.settings.values["symbols"] = "unicode"
         self.deck.open_window = mock.Mock()
         env = mock.patch.dict(os.environ, DECKRAIL_CLAUDE="/bin/claude")
         env.start()
@@ -217,15 +218,18 @@ class FolderCompletion(unittest.TestCase):
         self.assertEqual(tab, "\t")
         deck = object.__new__(sidebar.Deck)
         deck.scr, deck.draw, deck.put = screen, mock.Mock(), mock.Mock()
-        complete = mock.Mock(return_value="~/project/")
-        screen.get_wch.side_effect = [tab, "\n"]
-        self.assertEqual(deck.ask("Folder", "~/pro", complete), "~/project/")
-        complete.assert_called_once_with("~/pro")
-        screen.get_wch.side_effect = [tab, "\n"]
-        self.assertEqual(deck.ask("Name", "untouched"), "untouched")
-        screen.get_wch.side_effect = [tab, "\x1b", sidebar.curses.error("no input")]
-        self.assertIsNone(deck.ask("Folder", "~/pro", complete))
-        screen.timeout.assert_called_with(250)
+        with tempfile.TemporaryDirectory() as d:
+            deck.settings = Settings(os.path.join(d, "config.json"))
+            deck.settings.values["symbols"] = "unicode"
+            complete = mock.Mock(return_value="~/project/")
+            screen.get_wch.side_effect = [tab, "\n"]
+            self.assertEqual(deck.ask("Folder", "~/pro", complete), "~/project/")
+            complete.assert_called_once_with("~/pro")
+            screen.get_wch.side_effect = [tab, "\n"]
+            self.assertEqual(deck.ask("Name", "untouched"), "untouched")
+            screen.get_wch.side_effect = [tab, "\x1b", sidebar.curses.error("no input")]
+            self.assertIsNone(deck.ask("Folder", "~/pro", complete))
+            screen.timeout.assert_called_with(250)
 
 
 class Branching(unittest.TestCase):
@@ -508,6 +512,7 @@ class Rows(unittest.TestCase):
         self.addCleanup(d.cleanup)
         self.path = d.name + "/config.json"
         self.deck = sidebar.Deck(None, Settings(self.path))
+        self.deck.settings.values["symbols"] = "unicode"
         ui = mock.patch.object(tmux, "ui")  # so that no test changes the title of a deckrail that is open
         self.ui = ui.start()
         self.addCleanup(ui.stop)
@@ -2229,6 +2234,319 @@ class RecentFolders(unittest.TestCase):
         with mock.patch.object(deck, "open_window") as open_window:
             deck.key("f")
         open_window.assert_not_called()
+
+
+class PlainSymbols(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.root = d.name
+        self.path = os.path.join(d.name, "config.json")
+        self.deck = sidebar.Deck(None, Settings(self.path))
+        self.deck.settings.values["symbols"] = "plain"
+        ui = mock.patch.object(tmux, "ui")  # never retitle a deckrail that is open
+        ui.start()
+        self.addCleanup(ui.stop)
+
+    def row(self, key, status="idle", kind="claude", name=None, section="Sessions", **extra):
+        r = dict(key=key, win=key, name=name if name is not None else "session " + key,
+                 section=section, custom="", status=status, active=False, kind=kind, star=False,
+                 mark="", cwd="/tmp/project", branch="", sid="sid-" + key)
+        r.update(extra)
+        return r
+
+    def calls(self):
+        return [(c.args[0], c.args[1], c.args[2]) for c in self.deck.scr.addstr.call_args_list]
+
+    def draw(self, height=30, width=30):
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (height, width)
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        calls = self.calls()
+        grid = [[" "] * width for _ in range(height)]
+        for y, x, text in calls:
+            self.assertTrue(text.isascii(), "deckrail drew non-ASCII text: %r" % text)
+            self.assertLessEqual(x + sidebar.width(text), width, "text overflows the row: %r" % text)
+            for i, ch in enumerate(text):
+                if 0 <= y < height and x + i < width:
+                    grid[y][x + i] = ch
+        return "\n".join("".join(line).rstrip() for line in grid)
+
+    def test_setting_default_validation_and_saved_values(self):
+        from deckrail.settings import DEFAULTS, valid
+        self.assertEqual(DEFAULTS["symbols"], "unicode")
+        for value in ("unicode", "plain"):
+            self.assertTrue(valid("symbols", value))
+        for value in ("Plain", "ascii", "", None, True, 1):
+            self.assertFalse(valid("symbols", value))
+
+        self.deck.settings["symbols"] = "plain"
+        self.assertEqual(Settings(self.path)["symbols"], "plain")
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"symbols": "bogus"}, f)
+        settings = Settings(self.path)
+        self.assertEqual(settings["symbols"], "unicode")
+        self.assertIn("symbols", settings.warning)
+
+    def test_utf8_terminal_reads_locale_environment(self):
+        clean = {k: v for k, v in os.environ.items() if k not in ("LC_ALL", "LC_CTYPE", "LANG")}
+        cases = [
+            ({"LANG": "en_US.UTF-8"}, True),
+            ({"LANG": "C.UTF-8"}, True),
+            ({"LC_ALL": "en_US.utf8"}, True),
+            ({"LC_ALL": "C", "LANG": "en_US.UTF-8"}, False),
+            ({"LC_ALL": "POSIX"}, False),
+            # LC_CTYPE=C.UTF-8 here is Python's own PEP 538 coercion from LANG=C.
+            ({"LANG": "C", "LC_CTYPE": "C.UTF-8"}, False),
+            ({"LANG": "POSIX", "LC_CTYPE": "C.UTF-8"}, False),
+            ({"LC_CTYPE": "de_DE.ISO-8859-1", "LANG": "en_US.UTF-8"}, False),
+            ({"LC_CTYPE": "en_US.UTF-8", "LANG": "C"}, True),
+        ]
+        for extra, expected in cases:
+            with self.subTest(env=extra), \
+                    mock.patch.dict(os.environ, dict(clean, **extra), clear=True):
+                self.assertEqual(sidebar.utf8_terminal(), expected)
+        for encoding, expected in (("cp1252", False), ("UTF-8", True), ("utf-8", True)):
+            with mock.patch.dict(os.environ, clean, clear=True), \
+                    mock.patch.object(sidebar.locale, "getpreferredencoding", return_value=encoding), \
+                    mock.patch.object(sys, "flags", mock.Mock(utf8_mode=0)):
+                self.assertEqual(sidebar.utf8_terminal(), expected)
+        with mock.patch.dict(os.environ, clean, clear=True), \
+                mock.patch.object(sys, "flags", mock.Mock(utf8_mode=1)):
+            self.assertTrue(sidebar.utf8_terminal())
+
+    def test_non_utf8_terminal_uses_plain_unless_user_chose(self):
+        with mock.patch.dict(os.environ, {"LC_ALL": "C"}, clear=False):
+            settings = Settings(os.path.join(self.root, "auto.json"))
+            deck = sidebar.Deck(None, settings)
+            self.assertTrue(deck.plain_symbols())
+            self.assertEqual(deck.value("symbols"), "Plain")
+
+            # Choosing Unicode explicitly wins over the non-UTF-8 terminal, and persists.
+            deck.settings["symbols"] = "unicode"
+            self.assertFalse(deck.plain_symbols())
+            self.assertEqual(deck.value("symbols"), "Unicode")
+            reopened = sidebar.Deck(None, Settings(settings.path))
+            self.assertFalse(reopened.plain_symbols())
+
+            # Invalid saved values are ignored like an unset choice.
+            with open(settings.path, "w", encoding="utf-8") as f:
+                json.dump({"symbols": "invalid"}, f)
+            self.assertTrue(sidebar.Deck(None, Settings(settings.path)).plain_symbols())
+
+        with mock.patch.dict(os.environ, {"LC_ALL": "en_US.UTF-8"}, clear=False):
+            settings = Settings(os.path.join(self.root, "utf8.json"))
+            deck = sidebar.Deck(None, settings)
+            self.assertFalse(deck.plain_symbols())
+            self.assertEqual(deck.value("symbols"), "Unicode")
+            deck.settings["symbols"] = "plain"
+            self.assertTrue(deck.plain_symbols())
+            self.assertEqual(deck.value("symbols"), "Plain")
+
+    def test_plain_badges_are_distinct_ascii_characters(self):
+        self.deck.unread = {"@4"}
+        cases = {
+            "working": (self.row("@1", status="busy"), "*"),
+            "waiting": (self.row("@2", status="waiting"), "!"),
+            "exited": (self.row("@3", status="exited"), "x"),
+            "unread": (self.row("@4", status="idle"), "+"),
+            "shell_status": (self.row("@5", status="shell"), "~"),
+            "idle_shell": (self.row("@6", status="", kind="shell"), "$"),
+            "idle": (self.row("@7", status="idle"), "o"),
+        }
+        marks = {}
+        for name, (row, expected) in cases.items():
+            sym, _ = self.deck.badge(row)
+            self.assertEqual(sym, expected, name)
+            self.assertTrue(sym.isascii() and sym.isprintable())
+            marks[name] = sym
+        self.assertEqual(self.deck.badge(self.row("@8", status="blocked"))[0], "!")
+        self.assertEqual(len(set(marks.values())), len(marks), "statuses share a plain mark: %r" % marks)
+
+        # Marks set by the user stay as typed; color marks get a plain dot.
+        self.assertEqual(self.deck.mark_display("🔥")[0], "🔥")
+        self.assertTrue(self.deck.mark_display("red")[0].isascii())
+
+        self.deck.settings["symbols"] = "unicode"
+        self.assertEqual(self.deck.badge(cases["exited"][0])[0], "×")
+        self.assertEqual(self.deck.badge(cases["idle"][0])[0], "○")
+
+    def test_plain_draws_rows_headers_selection_marks_and_hints(self):
+        rows = [
+            self.row("@1", status="busy", star=True, section="Starred", mark="red",
+                     name="A very long working session name that must be shortened"),
+            self.row("@2", status="waiting", section="Work", custom="Work"),
+            self.row("@3", status="blocked", section="Work", custom="Work"),
+            self.row("@4", status="idle", branch="feature/plain-symbols", mark="blue"),
+            self.row("@5", status="exited"),
+            self.row("@6", status="", kind="shell", section="Shells"),
+            self.row("@7", status="shell", section="Shells"),
+            self.row("@8", status="busy", section="Background", job="job-1"),
+            self.row("@9", status="idle", section="Other windows", win=""),
+        ]
+        self.deck.rows = rows
+        self.deck.sections = sidebar.ordered(list(dict.fromkeys(r["section"] for r in rows)), [])
+        self.deck.unread = {"@4"}
+        self.deck.selected = {"@5"}
+        self.deck.waiting_since = {"@2": time.monotonic() - 75}
+        self.deck.settings["collapsed"] = ["Work"]  # needs-you rows still show under it
+        self.deck.settings["branch"] = True
+        self.deck.settings["permissions"] = "edits"
+        self.deck.say("Marked unread")
+        self.deck.arrange()
+
+        text = self.draw(44, 30)
+        for needle in ("v Starred", "> Work", "v Sessions", "v Shells", "v Background",
+                       "v Other windows", "feature/plain-symbols", "Marked unread", "(edits)",
+                       sidebar.PLAIN_HINTS[0], sidebar.PLAIN_HINTS[-1]):
+            self.assertIn(needle, text)
+        for hint in sidebar.PLAIN_HINTS:
+            self.assertTrue(hint.isascii())
+            self.assertLessEqual(sidebar.width(" " + hint), 29)
+
+        # Selected rows and section arrows use plain ASCII markers.
+        selected_lines = [line for line in text.splitlines() if line.startswith(">")]
+        self.assertTrue(any("session @5" in line for line in selected_lines), text)
+        collapsed = {i["header"]: i["closed"] for i in self.deck.nav if "header" in i}
+        self.assertTrue(collapsed["Work"])
+        self.assertFalse(collapsed["Sessions"])
+
+        # Branch/detail matches cut with a plain '.', not an ellipsis.
+        self.deck.search = "needle"
+        self.deck.searching = True
+        self.deck.rows = [self.row("@20", name="short", cwd="/" + "a" * 40 + "/needle/" + "b" * 40)]
+        self.deck.sections = ["Sessions"]
+        self.deck.arrange()
+        text = self.draw(40, 30)
+        self.assertIn(".", text)
+        self.assertIn("folder: ", text)
+
+        # Names and marks typed by the user are left alone, even when non-ASCII.
+        self.deck.search = ""
+        self.deck.searching = False
+        self.deck.rows = [self.row("@21", name="café 日本語", mark="🔥")]
+        self.deck.arrange()
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (20, 30)
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        drawn = "".join(t for _y, _x, t in self.calls())
+        self.assertIn("café", drawn)
+        self.assertIn("🔥", drawn)
+        plain_row = self.deck.nav[1]
+        self.assertTrue(self.deck.badge(plain_row)[0].isascii())
+
+    def test_plain_settings_screen_and_symbols_switching(self):
+        self.assertEqual(sidebar.SETTINGS[-1], ("symbols", "Symbols"))
+        self.assertEqual([label for _, label in sidebar.SETTINGS[:6]],
+                         ["Name", "Theme", "New session permissions", "Width", "Key hints", "Git branch"])
+        names = [name for name, _ in sidebar.SETTINGS]
+        sym_index = names.index("symbols")
+        self.deck.editing = sym_index
+        self.deck.settings["permissions"] = "never-ask"
+        text = self.draw(30, 30)
+        self.assertIn("Symbols", text)
+        self.assertIn("< Plain >", text)
+        self.assertIn("j/k choose  h/l change", text)
+        self.assertIn("esc done", text)
+
+        # Every settings row, including each permission note, is ASCII.
+        for permission in PERMISSIONS:
+            self.deck.settings["permissions"] = permission
+            for i in range(len(sidebar.SETTINGS)):
+                with self.subTest(permission=permission, setting=sidebar.SETTINGS[i][0]):
+                    self.deck.editing = i
+                    text = self.draw(32, 30)
+                    self.assertIn(sidebar.SETTINGS[i][1], text)
+                    self.assertIn(self.deck.value(sidebar.SETTINGS[i][0]), text)
+
+        # Switching Unicode <-> Plain updates both the marks and the value label at once.
+        self.deck.editing = sym_index
+        self.deck.settings["permissions"] = "default"
+        self.deck.settings_key("l")
+        self.assertEqual(self.deck.settings["symbols"], "unicode")
+        self.assertEqual(self.deck.value("symbols"), "Unicode")
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (30, 30)
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        self.assertIn("‹ Unicode ›", "".join(t for _y, _x, t in self.calls()))
+
+        self.deck.settings_key("h")
+        self.assertEqual(self.deck.settings["symbols"], "plain")
+        self.assertEqual(self.deck.value("symbols"), "Plain")
+        self.assertEqual(Settings(self.path)["symbols"], "plain")
+
+    def test_plain_new_session_options_screen(self):
+        self.deck.options = {"model": "default", "permissions": "auto"}
+        for row, shown in ((0, "Claude's default"), (1, "Auto")):
+            self.deck.option_row = row
+            text = self.draw(24, 30)
+            self.assertIn("< %s >" % shown, text)
+            self.assertIn("Enter start  esc cancel", text)
+            self.assertIn("j/k choose  h/l change", text)
+
+    def test_plain_help_screen_scrolled_and_unscrolled(self):
+        total = sum(1 + len(lines) for _, lines in sidebar.PLAIN_HELP)
+        height = 12
+        limit = max(0, total - (height - 1))
+        self.assertGreater(limit, 0)
+        seen = set()
+        for top in range(limit + 1):
+            self.deck.help_top = top
+            text = self.draw(height, 24)
+            self.assertIn("Esc back  j/k scroll", text.splitlines()[0])
+            seen.update(line.strip() for line in text.splitlines()[1:] if line.strip())
+        for title, lines in sidebar.PLAIN_HELP:
+            self.assertIn(title, seen)
+            for line in lines:
+                self.assertTrue(line.isascii())
+                self.assertIn(line, seen)
+
+        # When everything fits, the bar says Esc closes help; one-row panes still work.
+        self.deck.help_top = 0
+        self.assertIn("Esc closes help", self.draw(60, 30).splitlines()[0])
+        self.draw(1, 24)
+
+    def test_plain_prompts_and_folder_picker_are_ascii(self):
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (24, 30)
+        self.deck.scr.get_wch.side_effect = ["\n"]
+        with mock.patch.object(self.deck, "c", return_value=0):
+            answer = self.deck.ask("Rename session", "x" * 60)
+        self.assertEqual(answer, "x" * 60)
+        drawn = self.calls()
+        for _y, _x, text in drawn:
+            self.assertTrue(text.isascii())
+        bottom = "".join(t for y, _x, t in drawn if y == 23)
+        self.assertIn("> ", bottom)
+        self.assertIn("|", bottom)
+
+        long_dir = os.path.join(self.root, "nested" * 12)
+        with mock.patch.object(folders, "load", return_value=[long_dir]):
+            self.deck.scr = mock.Mock()
+            self.deck.scr.getmaxyx.return_value = (20, 30)
+            self.deck.scr.get_wch.side_effect = ["\n"]
+            with mock.patch.object(self.deck, "c", return_value=0):
+                picked = self.deck.pick_folder()
+            self.assertEqual(picked, long_dir)
+            drawn = self.calls()
+            for _y, _x, text in drawn:
+                self.assertTrue(text.isascii())
+            self.assertTrue(any("Up/Dn pick  Tab complete" in t for _y, _x, t in drawn))
+            self.assertTrue(any(t.startswith(" .") for _y, _x, t in drawn))
+
+        with mock.patch.object(folders, "load", return_value=[]):
+            self.deck.scr = mock.Mock()
+            self.deck.scr.getmaxyx.return_value = (20, 30)
+            self.deck.scr.get_wch.side_effect = ["\x1b", sidebar.curses.error("no input")]
+            with mock.patch.object(self.deck, "c", return_value=0):
+                self.assertIsNone(self.deck.pick_folder())
+            drawn = self.calls()
+            for _y, _x, text in drawn:
+                self.assertTrue(text.isascii())
+            self.assertTrue(any("Start in which folder? Tab" in t for _y, _x, t in drawn))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """The sidebar: a Slack-style list of Claude Code sessions."""
 import html
+import locale
 import os
 import subprocess
 import sys
@@ -53,11 +54,24 @@ HELP = [
 if tmux.WINDOWS:
     HINTS = [t.replace("⌥", "Alt+") for t in HINTS]
     HELP = [(title, [t.replace("⌥", "Alt+") for t in lines]) for title, lines in HELP]
+
+
 SETTINGS = [("title", "Name"), ("theme", "Theme"), ("permissions", "New session permissions"),
             ("width", "Width"), ("hints", "Key hints"), ("branch", "Git branch")]
 if sys.platform in ("darwin", "linux", "win32"):
     SETTINGS.append(("notifications", "Desktop notifications"))
+SETTINGS.append(("symbols", "Symbols"))
 OPTIONS = [("model", list(MODELS)), ("permissions", list(PERMISSIONS))]  # for one new session
+
+
+def plain_keys(text):
+    for old, new in (("⌥", "Alt+"), ("↑↓ ⏎", "Enter"), ("↑/k ↓/j", "j/k"), ("←/h →/l", "h/l")):
+        text = text.replace(old, new)
+    return text
+
+
+PLAIN_HINTS = [plain_keys(t) for t in HINTS]
+PLAIN_HELP = [(title, [plain_keys(t) for t in lines]) for title, lines in HELP]
 
 
 def notify(name, waiting):
@@ -109,7 +123,23 @@ def width(s):
                2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
 
 
-def fit(s, n):
+def utf8_terminal():
+    """Whether the terminal is set to UTF-8, from its locale or preferred encoding."""
+    for key in ("LC_ALL", "LC_CTYPE", "LANG"):
+        value = os.environ.get(key, "")
+        if not value:
+            continue
+        # Python's locale coercion (PEP 538) sets LC_CTYPE=C.UTF-8 when LC_ALL and LANG are C.
+        if key == "LC_CTYPE" and value == "C.UTF-8" and not os.environ.get("LC_ALL") \
+                and os.environ.get("LANG", "") in ("C", "POSIX"):
+            continue
+        return "utf" in value.lower()
+    if getattr(sys.flags, "utf8_mode", 0):
+        return True
+    return (locale.getpreferredencoding(False) or "").lower().replace("-", "") == "utf8"
+
+
+def fit(s, n, plain=False):
     if n <= 0:
         return ""
     s = "".join(c for c in s if c.isprintable())
@@ -117,10 +147,10 @@ def fit(s, n):
         return s + " " * (n - width(s))
     while s and width(s) > n - 1:
         s = s[:-1]
-    return s + "…" + " " * (n - 1 - width(s))
+    return s + ("." if plain else "…") + " " * (n - 1 - width(s))
 
 
-def fit_tail(s, n):
+def fit_tail(s, n, plain=False):
     """Fit a path into n columns, keeping the end when it has to be cut."""
     if n <= 0:
         return ""
@@ -129,7 +159,7 @@ def fit_tail(s, n):
         return s + " " * (n - width(s))
     while s and width(s) > n - 1:
         s = s[1:]
-    return "…" + s + " " * (n - 1 - width(s))
+    return ("." if plain else "…") + s + " " * (n - 1 - width(s))
 
 
 def display_folder(folder, home):
@@ -372,6 +402,19 @@ class Deck:
     def loud(self, r):
         return r["active"] or r["key"] in self.unread or r["status"] in NEEDS_YOU
 
+    def plain_symbols(self):
+        """Plain keyboard symbols: when chosen, or automatically on non-UTF-8 terminals."""
+        chosen = self.settings.values.get("symbols")
+        if chosen in ("unicode", "plain"):
+            return chosen == "plain"
+        return not utf8_terminal()
+
+    def fit(self, s, n):
+        return fit(s, n, self.plain_symbols())
+
+    def fit_tail(self, s, n):
+        return fit_tail(s, n, self.plain_symbols())
+
     # ---- actions ----------------------------------------------------------
     def say(self, text, secs=4):
         self.msg, self.msg_until = text, time.time() + secs
@@ -431,7 +474,7 @@ class Deck:
             return "", None
         name = mark.lower()
         if name in MARK_COLORS:
-            return "●", self.mark_pairs.get(name)
+            return ("*" if self.plain_symbols() else "●"), self.mark_pairs.get(name)
         return mark, None
 
     def set_mark(self, r):
@@ -537,6 +580,8 @@ class Deck:
                 self.settings["title"] = title or "deckrail"
         elif name in ("hints", "branch", "notifications"):
             self.settings[name] = not self.settings[name]
+        elif name == "symbols":
+            self.settings[name] = "unicode" if self.plain_symbols() else "plain"
         else:
             options = {"theme": list(self.settings.themes()), "permissions": list(PERMISSIONS), "width": WIDTHS}[name]
             now = self.settings[name]
@@ -555,6 +600,8 @@ class Deck:
             return "On" if v else "Off"
         if name in ("hints", "branch"):
             return "Shown" if v else "Hidden"
+        if name == "symbols":
+            return "Plain" if self.plain_symbols() else "Unicode"
         return str(v).capitalize() if name == "theme" else str(v)
 
     def settings_key(self, c):
@@ -576,7 +623,8 @@ class Deck:
     def draw_choices(self, title, rows, selected, permissions, kind, keys):
         """A screen of (name, label, value) rows, with a note under the permissions."""
         h, w = self.scr.getmaxyx()
-        self.put(0, 0, fit(" " + title, w - 1), self.c(7) | curses.A_BOLD)
+        plain = self.plain_symbols()
+        self.put(0, 0, self.fit(" " + title, w - 1), self.c(7) | curses.A_BOLD)
         y = 2
         note = PERMISSIONS[permissions][2]
         # Reserve the bottom two rows for shortcuts. Only space out the rows if they all fit.
@@ -584,18 +632,20 @@ class Deck:
         gap = 1 if needed + len(rows) - 1 <= h - y - 2 else 0
         for n, (name, label, value) in enumerate(rows):
             on = n == selected
-            self.put(y, 0, fit(" " + label, w - 1), self.c(1))
-            self.put(y + 1, 0, fit(" ‹ %s ›" % value if on else "   " + value, w - 1),
+            self.put(y, 0, self.fit(" " + label, w - 1), self.c(1))
+            shown = (" < %s >" if plain else " ‹ %s ›") % value if on else "   " + value
+            self.put(y + 1, 0, self.fit(shown, w - 1),
                      self.c(5) | curses.A_BOLD if on else self.c(6))
             self.hit[y] = self.hit[y + 1] = {kind: n}
             y += 2
             if name == "permissions" and note:
                 risky = permissions == "never-ask"
-                self.put(y, 0, fit("   " + note, w - 1), self.c(2 if risky else 1))
+                self.put(y, 0, self.fit("   " + note, w - 1), self.c(2 if risky else 1))
                 y += 1
             y += gap
-        self.put(h - 2, 0, fit(" ↑↓ choose  ←→ change", w - 1), self.c(1))
-        self.put(h - 1, 0, fit(" " + keys, w - 1), self.c(1))
+        choose = " j/k choose  h/l change" if plain else " ↑↓ choose  ←→ change"
+        self.put(h - 2, 0, self.fit(choose, w - 1), self.c(1))
+        self.put(h - 1, 0, self.fit(" " + keys, w - 1), self.c(1))
 
     # ---- new session screen -----------------------------------------------
     def choose_options(self):
@@ -625,8 +675,9 @@ class Deck:
     def draw_options(self):
         rows = [("model", "Model", MODELS[self.options["model"]]),
                 ("permissions", "Permissions", PERMISSIONS[self.options["permissions"]][1])]
+        keys = "Enter start  esc cancel" if self.plain_symbols() else "⏎ start  esc cancel"
         self.draw_choices("New session", rows, self.option_row, self.options["permissions"],
-                          "option", "⏎ start  esc cancel")
+                          "option", keys)
 
     def resize(self):
         width = str(self.settings["width"])
@@ -664,11 +715,12 @@ class Deck:
             while True:
                 h, w = self.scr.getmaxyx()
                 self.draw()
-                self.put(h - 2, 0, fit(" " + prompt, w - 1), curses.A_BOLD)
+                self.put(h - 2, 0, self.fit(" " + prompt, w - 1), curses.A_BOLD)
                 shown = text
                 while width(shown) > w - 5:
                     shown = shown[1:]
-                self.put(h - 1, 0, fit(" › " + shown + "▏", w - 1), curses.A_BOLD)
+                line = ("> " + shown + "|") if self.plain_symbols() else (" › " + shown + "▏")
+                self.put(h - 1, 0, self.fit(line, w - 1), curses.A_BOLD)
                 self.scr.refresh()
                 try:
                     c = read_key(self.scr, -1)
@@ -706,7 +758,8 @@ class Deck:
                 elif selected is not None:
                     selected = max(0, min(selected, len(matches) - 1))
                 self.scr.erase()
-                self.put(0, 0, fit(" Start in folder", w - 1), self.c(7) | curses.A_BOLD)
+                plain = self.plain_symbols()
+                self.put(0, 0, self.fit(" Start in folder", w - 1), self.c(7) | curses.A_BOLD)
                 room = max(0, h - 4)
                 if matches and room:
                     if selected is not None:
@@ -717,15 +770,18 @@ class Deck:
                     top = max(0, min(top, max(0, len(matches) - room)))
                     for n, folder in enumerate(matches[top:top + room], top):
                         attr = curses.A_REVERSE if n == selected else self.c(6)
-                        self.put(1 + n - top, 0, " " + fit_tail(display_folder(folder, home), w - 2), attr)
+                        self.put(1 + n - top, 0, " " + self.fit_tail(display_folder(folder, home), w - 2), attr)
                 elif room:
-                    self.put(1, 0, fit(" Type a path, Tab to complete", w - 1), self.c(1))
-                hint = " ↑↓ pick  Tab complete" if matches else " Start in which folder? Tab"
-                self.put(h - 2, 0, fit(hint, w - 1), curses.A_BOLD)
+                    self.put(1, 0, self.fit(" Type a path, Tab to complete", w - 1), self.c(1))
+                hint = " Up/Dn pick  Tab complete" if plain else " ↑↓ pick  Tab complete"
+                if not matches:
+                    hint = " Start in which folder? Tab"
+                self.put(h - 2, 0, self.fit(hint, w - 1), curses.A_BOLD)
                 shown = text
                 while width(shown) > w - 5:
                     shown = shown[1:]
-                self.put(h - 1, 0, fit(" › " + shown + "▏", w - 1), curses.A_BOLD)
+                line = ("> " + shown + "|") if plain else (" › " + shown + "▏")
+                self.put(h - 1, 0, self.fit(line, w - 1), curses.A_BOLD)
                 self.scr.refresh()
                 try:
                     c = read_key(self.scr, -1)
@@ -970,17 +1026,18 @@ class Deck:
 
     def badge(self, r):
         s = r["status"]
+        plain = self.plain_symbols()
         if s in WORKING:
-            return SPIN[int(time.time() * 4) % len(SPIN)], self.c(3)
+            return ("*" if plain else SPIN[int(time.time() * 4) % len(SPIN)]), self.c(3)
         if s in NEEDS_YOU:
             return "!", self.c(2) | curses.A_BOLD
         if s == "exited":
-            return "×", self.c(2)
+            return ("x" if plain else "×"), self.c(2)
         if r["key"] in self.unread:
-            return "●", self.c(4) | curses.A_BOLD
+            return ("+" if plain else "●"), self.c(4) | curses.A_BOLD
         if s == "shell":
-            return "◌", self.c(3)
-        return ("$" if r.get("kind") == "shell" else "○"), self.c(1)
+            return ("~" if plain else "◌"), self.c(3)
+        return ("$" if r.get("kind") == "shell" else ("o" if plain else "○")), self.c(1)
 
     def c(self, n):
         try:
@@ -989,8 +1046,9 @@ class Deck:
             return 0
 
     def draw_help(self, h, w):
+        plain = self.plain_symbols()
         rows = []
-        for title, lines in HELP:
+        for title, lines in PLAIN_HELP if plain else HELP:
             rows.append((title, self.c(7) | curses.A_BOLD))
             rows.extend((line, self.c(1)) for line in lines)
         # Keep the controls visible while scrolling, unless only one row fits.
@@ -998,11 +1056,14 @@ class Deck:
         limit = max(0, len(rows) - (h - start))
         self.help_top = min(self.help_top, limit)
         if start:
-            hint = "Esc back  ↑↓ scroll" if limit else "Esc closes help"
-            self.put(0, 0, fit(" " + hint, w - 1), curses.A_BOLD)
+            if limit:
+                hint = "Esc back  j/k scroll" if plain else "Esc back  ↑↓ scroll"
+            else:
+                hint = "Esc closes help"
+            self.put(0, 0, self.fit(" " + hint, w - 1), curses.A_BOLD)
         visible = rows[self.help_top:self.help_top + h - start]
         for y, (line, attr) in enumerate(visible, start):
-            self.put(y, 0, fit(" " + line, w - 1), attr)
+            self.put(y, 0, self.fit(" " + line, w - 1), attr)
         self.scr.refresh()
 
     def draw(self):
@@ -1017,8 +1078,9 @@ class Deck:
         if self.options is not None:
             self.draw_options()
             return self.scr.refresh()
+        plain = self.plain_symbols()
         title = "/" + self.search if self.searching else self.settings["title"]
-        self.put(0, 0, fit(" " + title, w - 1), self.c(7) | curses.A_BOLD)
+        self.put(0, 0, self.fit(" " + title, w - 1), self.c(7) | curses.A_BOLD)
         mode = self.settings["permissions"]
         new = "new", " + New session" + ("" if mode == "default" else " (%s)" % mode)
         number = {r["key"]: n for n, r in enumerate(self.rows)}
@@ -1042,7 +1104,7 @@ class Deck:
                             folded += len(char.casefold())
                             if folded > offset:
                                 if width(label + value[:start] + self.search) > w - 1:
-                                    detail = ("…" if start else "") + value[start:]
+                                    detail = (("." if plain else "…") if start else "") + value[start:]
                                 break
                     lines.append(({"branch_line": True, "session": r}, label + detail))
                 if r.get("branch") and not (match and match[0] == "branch"):
@@ -1052,7 +1114,7 @@ class Deck:
                 lines.append(new)
         if new not in lines:
             lines += [(None, ""), new]
-        help_rows = HINTS if h > 24 and self.settings["hints"] else []
+        help_rows = (PLAIN_HINTS if plain else HINTS) if h > 24 and self.settings["hints"] else []
         has_marks = w - 7 > 5 and any(r.get("mark") for r in self.rows)
         room = max(1, h - 2 - len(help_rows) - 1)
         limit = max(0, len(lines) - room)
@@ -1065,19 +1127,20 @@ class Deck:
             self.reveal = False
         for y, (item, val) in enumerate(lines[self.top:self.top + room], 1):
             if item is None:
-                self.put(y, 0, fit(val, w - 1), self.c(1))
+                self.put(y, 0, self.fit(val, w - 1), self.c(1))
                 continue
             if "branch_line" in item:
                 self.hit[y] = item["session"]
-                self.put(y, 0, fit(val, w - 1), self.c(1))
+                self.put(y, 0, self.fit(val, w - 1), self.c(1))
                 continue
             self.hit[y] = item
             if item == "new":
-                self.put(y, 0, fit(val, w - 1), self.c(1))
+                self.put(y, 0, self.fit(val, w - 1), self.c(1))
                 continue
             if "header" in item:
                 on = self.focused and item["key"] == self.cursor
-                self.put(y, 0, fit(" %s %s" % ("▸" if item["closed"] else "▾", item["header"]), w - 1),
+                arrow = (">" if item["closed"] else "v") if plain else ("▸" if item["closed"] else "▾")
+                self.put(y, 0, self.fit(" %s %s" % (arrow, item["header"]), w - 1),
                          curses.A_REVERSE if on else self.c(1))
                 continue
             sym, sa = self.badge(item)
@@ -1087,29 +1150,30 @@ class Deck:
             if self.focused and item["key"] == self.cursor:
                 attr = sa = curses.A_REVERSE
             num = str(val + 1) if val < 9 else " "
-            self.put(y, 0, ("✓" if item["key"] in self.selected else " ") + sym + " ", sa)
+            check = (">" if plain else "✓") if item["key"] in self.selected else " "
+            self.put(y, 0, check + sym + " ", sa)
             name_x = 3
             name_room = w - 7
             if has_marks:
                 glyph, pair = self.mark_display(item.get("mark", ""))
                 mark_attr = (self.c(pair) if pair is not None and not item["active"] and attr != curses.A_REVERSE
                              else attr)
-                self.put(y, 3, fit(glyph, 2) + " ", mark_attr)
+                self.put(y, 3, self.fit(glyph, 2) + " ", mark_attr)
                 name_x = 6
                 name_room -= 3
             since = self.waiting_since.get(item["key"])
             elapsed = short_duration(time.monotonic() - since) if since is not None else ""
             if elapsed and name_room > len(elapsed) + 2:
-                name = fit(item["name"], name_room - len(elapsed) - 1) + " " + elapsed
+                name = self.fit(item["name"], name_room - len(elapsed) - 1) + " " + elapsed
             else:
-                name = fit(item["name"], name_room)
+                name = self.fit(item["name"], name_room)
             self.put(y, name_x, name, attr)
             self.put(y, w - 4, " " + num + " ", attr if item["active"] or attr == curses.A_REVERSE else self.c(1))
         base = h - len(help_rows)
         if time.time() < self.msg_until:
-            self.put(base - 1, 0, fit(" " + self.msg, w - 1), self.c(3))
+            self.put(base - 1, 0, self.fit(" " + self.msg, w - 1), self.c(3))
         for n, t in enumerate(help_rows):
-            self.put(base + n, 0, fit(" " + t, w - 1), self.c(1))
+            self.put(base + n, 0, self.fit(" " + t, w - 1), self.c(1))
         self.scr.refresh()
 
     def paint(self):
