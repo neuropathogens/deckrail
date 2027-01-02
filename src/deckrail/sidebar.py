@@ -223,6 +223,7 @@ class Deck:
         self.focused = False
         self.unread = set()
         self.manual_unread = set()
+        self.saved_others = None    # stored marks of rows without a window, None until read
         self.selected = set()
         self.last = {}          # key -> previous status
         self.waiting_since = {} # key -> monotonic time when its current attention status began
@@ -243,6 +244,9 @@ class Deck:
     # ---- data -------------------------------------------------------------
     def refresh(self):
         attached, extra = claude.discover(self.procs)
+        if self.saved_others is None:  # read once, then only written
+            self.saved_others = tmux.sessions("show", "-v", "-t", "main", "@unread_others").stdout.strip()
+        others = dict(item.split("=", 1) for item in self.saved_others.split() if "=" in item)
         rows = []
         snapshot = {}
         for w in attached:
@@ -252,7 +256,7 @@ class Deck:
                 section=STARRED if w["star"] else w["custom"] or ("Shells" if w["kind"] == "shell" else "Sessions"),
                 name=w["name"], mark=w["mark"], note=w["note"],
                 status="exited" if w["dead"] else (s or {}).get("status", ""), active=w["active"],
-                cwd=(s or {}).get("cwd"), sid=(s or {}).get("sessionId"))
+                cwd=(s or {}).get("cwd"), sid=(s or {}).get("sessionId"), unread=w["unread"])
             win = w["win"]
             if not w["dead"] and not w["job"] and w["kind"] != "shell":
                 if s and s.get("sessionId") and s.get("cwd"):
@@ -271,7 +275,7 @@ class Deck:
             s = e["session"]
             row = dict(key="p%d" % s["pid"], win=None, name=e["name"], mark="",
                        status=s.get("status", ""), active=False, cwd=s.get("cwd"), sid=s.get("sessionId"),
-                       section=e["section"])
+                       section=e["section"], unread=others.get("p%d" % s["pid"], ""))
             if self.settings["branch"]:
                 row["branch"] = self.git_branch(s.get("cwd"))
             if "tty" in e:
@@ -291,6 +295,10 @@ class Deck:
         }
         for r in rows:
             before = self.last.get(r["key"])
+            if r["key"] not in self.last and r["unread"]:  # marked before the sidebar restarted
+                self.unread.add(r["key"])
+                if r["unread"] == "u":
+                    self.manual_unread.add(r["key"])
             if self.settings["notifications"] and not r["active"] and before is not None:
                 if r["status"] in NEEDS_YOU and before not in NEEDS_YOU:
                     notify(r["name"], True)
@@ -303,10 +311,27 @@ class Deck:
         self.last = {r["key"]: r["status"] for r in rows}
         self.unread &= set(self.last)
         self.manual_unread &= set(self.last)
+        self.save_unread(rows)
         self.selected &= {r["key"] for r in rows if r["win"]}
         self.rows = rows
         self.update_title()
         self.arrange()
+
+    def save_unread(self, rows):
+        """Keep unread marks in tmux so they outlive the sidebar. Only changes are written."""
+        others = []
+        for r in rows:
+            value = "u" if r["key"] in self.manual_unread else "1" if r["key"] in self.unread else ""
+            if r["win"]:
+                if value != r["unread"]:
+                    self.option(r, "@unread", value)
+            elif value:  # no window to keep it on: these share one option of the session
+                others.append(r["key"] + "=" + value)
+        others = " ".join(sorted(others))
+        if others != self.saved_others:
+            self.saved_others = others
+            tmux.sessions("set", "-t", "main", "@unread_others", others) if others else \
+                tmux.sessions("set", "-u", "-t", "main", "@unread_others")
 
     def update_title(self):
         """Count every session that needs you, even the open one: the terminal may be behind other windows."""

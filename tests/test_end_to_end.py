@@ -414,6 +414,34 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: "Start in which folder?" not in d.sidebar(), "the cancelled folder prompt")
         self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 2)
 
+    def test_unread_marks_survive_a_reload(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        d.type("\x1bn")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+        first = d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}").split()[0]
+        d.tmux("s", "send-keys", "-t", first, "busy", "Enter")
+        d.wait(lambda: any(c in d.sidebar() for c in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"), "the spinner")
+        d.tmux("s", "send-keys", "-t", first, "idle", "Enter")
+        d.wait(lambda: d.sidebar().count("● api") == 1, "the automatic mark")
+        self.focus_sidebar()
+        d.type("u")  # and one by hand, on the open session
+        d.wait(lambda: d.sidebar().count("● api") == 2, "the manual mark")
+
+        def reload():
+            self.focus_sidebar()
+            d.type("q")
+            self.assertEqual(d.exit_code(), 0)
+            self.assertEqual(d.cli("reload").returncode, 0)
+            d.open()
+
+        reload()
+        d.wait(lambda: d.sidebar().count("● api") == 2, "both marks after a reload")
+        d.type("\x1b1")
+        d.wait(lambda: d.sidebar().count("● api") == 1, "the opened session to be read")
+        reload()
+        d.wait(lambda: d.sidebar().count("● api") == 1 and "○ api" in d.sidebar(), "only the manual mark")
+
     def test_session_marks(self):
         d = self.d
         d.wait(lambda: "○ api" in d.sidebar(), "the first session")
