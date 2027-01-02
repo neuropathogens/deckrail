@@ -150,6 +150,186 @@ class NewSessionOptions(unittest.TestCase):
             self.assertIsNone(self.press(sidebar.curses.KEY_MOUSE))
         self.assertEqual(self.press("\n"), self.started("--permission-mode", "acceptEdits"))
 
+class StartingPoints(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = temp.name
+        self.path = os.path.join(temp.name, "config.json")
+        self.deck = sidebar.Deck(mock.Mock(), Settings(self.path))
+        self.deck.new = mock.Mock()
+        self.deck.say = mock.Mock()
+
+    def save(self, name="Work", model="opus", permissions="auto"):
+        return self.deck.save_starting_point(
+            name, self.folder, model, permissions
+        )
+
+    def test_save_and_reload(self):
+        self.assertTrue(self.save())
+        self.assertEqual(Settings(self.path)["starting_points"], [
+            {
+                "name": "Work",
+                "folder": self.folder,
+                "model": "opus",
+                "permissions": "auto",
+            }
+        ])
+        self.deck.new.assert_not_called()
+
+    def test_start_saved_point(self):
+        self.save()
+        self.assertTrue(self.deck.start_starting_point(0))
+        self.deck.new.assert_called_once_with(
+            self.folder, model="opus", permissions="auto"
+        )
+
+    def test_rename(self):
+        self.save()
+        self.assertTrue(self.deck.rename_starting_point(0, "Personal"))
+        self.assertEqual(
+            Settings(self.path)["starting_points"][0]["name"],
+            "Personal"
+        )
+
+    def test_delete(self):
+        self.save()
+        self.assertTrue(self.deck.delete_starting_point(0))
+        self.assertEqual(Settings(self.path)["starting_points"], [])
+
+    def test_missing_folder(self):
+        folder = os.path.join(self.folder, "project")
+        os.mkdir(folder)
+        self.deck.save_starting_point(
+            "Project", folder, "opus", "auto"
+        )
+        os.rmdir(folder)
+        self.assertFalse(self.deck.start_starting_point(0))
+        self.deck.new.assert_not_called()
+        self.deck.say.assert_called_with("No such folder")
+
+    def test_invalid_config_entry(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"starting_points": [
+                {"name": "Broken", "model": "unknown"}
+            ]}, f)
+        settings = Settings(self.path)
+        self.assertEqual(settings["starting_points"], [])
+        self.assertIn("starting_points", settings.warning)
+
+    def test_filter_case_insensitive(self):
+        self.save("Backend")
+        self.save("Frontend")
+        matches = self.deck.starting_point_matches("BACK")
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0][1]["name"], "Backend")
+
+    def test_duplicate_name(self):
+        self.assertTrue(self.save("Work"))
+        self.assertFalse(self.save("work"))
+        self.assertEqual(len(self.deck.settings["starting_points"]), 1)
+
+    def test_relative_folder_saved_as_absolute(self):
+        self.deck.cwd = mock.Mock(return_value=self.folder)
+        os.mkdir(os.path.join(self.folder, "project"))
+        self.assertTrue(self.deck.save_starting_point(
+            "Project", "project", "opus", "auto"
+        ))
+        self.assertEqual(
+            self.deck.settings["starting_points"][0]["folder"],
+            os.path.join(self.folder, "project")
+        )
+
+    def test_keyboard_filter_and_start(self):
+        self.save("Backend")
+        self.save("Frontend")
+        self.deck.key("P")
+        for char in "front":
+            self.deck.key(char)
+        self.deck.key("\n")
+        self.deck.new.assert_called_once_with(
+            self.folder, model="opus", permissions="auto"
+        )
+        self.assertFalse(self.deck.preset_open)
+
+    def test_keyboard_escape(self):
+        self.deck.key("P")
+        self.assertTrue(self.deck.preset_open)
+        self.deck.key("\x1b")
+        self.assertFalse(self.deck.preset_open)
+        self.deck.new.assert_not_called()
+
+    def test_never_ask_warning(self):
+        self.save(permissions="never-ask")
+        self.deck.key("P")
+        self.deck.scr.getmaxyx.return_value = (24, 30)
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        lines = [
+            call.args[2]
+            for call in self.deck.scr.addstr.call_args_list
+        ]
+        self.assertTrue(any("NEVER ASK" in line for line in lines))
+
+
+    def test_keyboard_create(self):
+        self.deck.ask = mock.Mock(return_value="Project")
+        self.deck.pick_folder = mock.Mock(return_value=self.folder)
+        self.deck.key("P")
+        self.deck.key("\n")
+        self.assertIsNotNone(self.deck.options)
+        self.deck.key("l")
+        self.deck.key("\n")
+        items = Settings(self.path)["starting_points"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "Project")
+        self.assertEqual(items[0]["model"], "opus")
+        self.deck.new.assert_not_called()
+
+    def test_keyboard_cancel_creation(self):
+        self.deck.ask = mock.Mock(return_value="Project")
+        self.deck.pick_folder = mock.Mock(return_value=self.folder)
+        self.deck.key("P")
+        self.deck.key("\n")
+        self.deck.key("\x1b")
+        self.assertEqual(self.deck.settings["starting_points"], [])
+        self.assertIsNone(self.deck.preset_draft)
+        self.deck.new.assert_not_called()
+
+    def test_keyboard_rename(self):
+        self.save()
+        self.deck.ask = mock.Mock(return_value="Renamed")
+        self.deck.key("P")
+        self.deck.key(sidebar.curses.KEY_DOWN)
+        self.deck.key("\t")
+        self.assertEqual(
+            self.deck.settings["starting_points"][0]["name"],
+            "Renamed"
+        )
+
+    def test_keyboard_delete_confirmation(self):
+        self.save()
+        self.deck.ask = mock.Mock(side_effect=["n", "y"])
+        self.deck.key("P")
+        self.deck.key(sidebar.curses.KEY_DOWN)
+        self.deck.key("\x04")
+        self.assertEqual(len(self.deck.settings["starting_points"]), 1)
+        self.deck.key("\x04")
+        self.assertEqual(self.deck.settings["starting_points"], [])
+
+    def test_keyboard_missing_folder(self):
+        folder = os.path.join(self.folder, "removed")
+        os.mkdir(folder)
+        self.deck.save_starting_point("Removed", folder, "opus", "auto")
+        os.rmdir(folder)
+        self.deck.key("P")
+        self.deck.key(sidebar.curses.KEY_DOWN)
+        self.deck.key("\n")
+        self.deck.new.assert_not_called()
+        self.assertTrue(self.deck.preset_open)
+        self.deck.say.assert_called_with("No such folder")
+
+
 class ITerm2Focus(unittest.TestCase):
     def test_matching_session_is_focused(self):
         with mock.patch.object(terminals.sys, "platform", "darwin"), \

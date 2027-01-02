@@ -32,7 +32,8 @@ THEMES = {
 
 DEFAULTS = {"title": "deckrail", "theme": "default", "permissions": "default", "width": 30,
             "hints": True, "branch": False, "notifications": False,
-            "sections": [], "collapsed": [], "themes": {}, "symbols": "unicode"}
+            "sections": [], "collapsed": [], "themes": {}, "symbols": "unicode",
+            "starting_points": []}
 
 
 def default_path():
@@ -40,9 +41,27 @@ def default_path():
     return os.path.join(base, "deckrail", "config.json")
 
 
+def valid_starting_point(item):
+    """Validate a saved starting point, including missing folders."""
+    return (
+        isinstance(item, dict)
+        and isinstance(item.get("name"), str)
+        and bool(item["name"].strip())
+        and isinstance(item.get("folder"), str)
+        and "\x00" not in item["folder"]
+        and os.path.isabs(item["folder"])
+        and isinstance(item.get("model"), str)
+        and item["model"] in MODELS
+        and isinstance(item.get("permissions"), str)
+        and item["permissions"] in PERMISSIONS
+    )
+
+
 def valid(key, value):
     if type(value) is not type(DEFAULTS[key]):
         return False
+    if key == "starting_points":
+        return all(valid_starting_point(item) for item in value)
     if key == "permissions":
         return value in PERMISSIONS
     if key == "symbols":
