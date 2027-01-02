@@ -176,6 +176,7 @@ The Option keys that work from anywhere can be changed too, for example when you
 - `deckrail status`: list running sessions with status and name, even when deckrail is closed (missing status shows as `unknown`)
 - `deckrail status --json`: print running sessions as a JSON array of `name` and `status` objects (`[]` when none)
 - `deckrail go NAME`: switch to a session from another terminal. Part of the name is enough if only one session has it, and case doesn't matter. If deckrail is closed, you'll see that session when you open it. Exits 1 and changes nothing when no session or several match.
+- `deckrail wait NAME [--timeout SECONDS]`: wait until a session stops working, then exit with a code that says why. Matched as in `deckrail go` (same matching and exit 1 when nothing or several match). Returns right away if it isn't working already. Omit `--timeout` to wait indefinitely.
 - `deckrail doctor`: check tmux, Claude Code, settings and the sidebar crash log (and on macOS, the Option key) without starting sessions or changing files
 - `deckrail reload`: restart the layout without touching sessions
 - `deckrail stop`: end every session and quit
@@ -185,6 +186,22 @@ Set `DECKRAIL_CLAUDE` if `claude` isn't on your PATH. If the sidebar crashes it 
 `doctor` also lists the Option keys in your settings. It reports every check even if one fails, and exits 1 when a problem is found (0 otherwise). A missing config is normal on first run; invalid JSON or ignored settings are reported without renaming or repairing the file. A non-empty sidebar crash log is reported with its path, not its potentially sensitive contents. Both paths honor `XDG_CONFIG_HOME` / `XDG_STATE_HOME` when set.
 
 On macOS only, `doctor` also checks whether Option acts as Meta in Terminal or iTerm2 (reading preferences only, never changing them). It checks `TERM_PROGRAM`, falling back to `LC_TERMINAL` inside tmux. When it's off, the line is `FAIL` and names the exact setting to turn on (as above). For another terminal, or when a profile can't be read (`unknown`), it prints a neutral `INFO` line and still exits 0. On Linux and Windows this check doesn't appear.
+
+`deckrail wait` looks once a second and follows the session's id after the first look, so renaming the session while waiting doesn't lose it. Its exit code says why it returned:
+
+- `0`: finished — it stopped working on its own, or it wasn't working when you called it
+- `1`: no session matched, several matched, or `--timeout` wasn't a number of 0 seconds or more
+- `2`: it is waiting for you (status `waiting` or `blocked`)
+- `3`: it was closed (its window closed or its process exited)
+- `4`: `--timeout` ran out while it was still working
+- `130`: stopped with Ctrl+C (also exits without a traceback)
+
+So a script can chain work on completion and keep a safety limit:
+
+```sh
+deckrail wait api && make test                  # run tests once api finishes
+deckrail wait api --timeout 600 && make test    # give up after 10 minutes instead
+```
 
 ## How it works
 

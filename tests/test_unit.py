@@ -3176,6 +3176,190 @@ class Go(unittest.TestCase):
         self.assertEqual(self.go("a[31mred", windows=windows), self.switched("@1"))
 
 
+class Wait(unittest.TestCase):
+    @staticmethod
+    def item(win, name, status, sid="s-" + "@1", dead=False):
+        s = {"status": status, "sessionId": sid} if status is not None else None
+        return dict(win=win, name=name, dead=dead, kind="claude", session=s)
+
+    def run_wait(self, polls, name="api", extra_args=(), extra=(), interrupt_on_sleep=None):
+        clock = [1000.0]
+        sleeps = []
+        calls = {"discover": 0}
+        polls = list(polls)
+        out, err = io.StringIO(), io.StringIO()
+
+        def discover(_processes):
+            i = calls["discover"]
+            calls["discover"] += 1
+            step = polls[i] if i < len(polls) else polls[-1]
+            if isinstance(step, BaseException):
+                raise step
+            return step, (list(extra) if i == 0 else [])
+
+        def monotonic():
+            return clock[0]
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+            if interrupt_on_sleep is not None and len(sleeps) == interrupt_on_sleep:
+                raise KeyboardInterrupt
+
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+             mock.patch.object(tmux, "problem", return_value=None), \
+             mock.patch.object(claude, "Processes", return_value=object()), \
+             mock.patch.object(claude, "discover", side_effect=discover), \
+             mock.patch.object(time, "monotonic", side_effect=monotonic), \
+             mock.patch.object(time, "sleep", side_effect=sleep), \
+             mock.patch.object(tmux, "sessions", side_effect=AssertionError("wait must not call tmux directly")), \
+             mock.patch.object(tmux, "ui", side_effect=AssertionError("wait must not call ui tmux")), \
+             mock.patch.object(cli, "Settings", side_effect=AssertionError("wait must not construct Settings")), \
+             mock.patch.object(cli, "start", side_effect=AssertionError("wait must not start sessions")), \
+             mock.patch.object(sidebar, "notify", side_effect=AssertionError("wait must not notify")):
+            code = cli.main(["wait", name, *extra_args])
+        return code, out.getvalue(), err.getvalue(), sleeps, calls["discover"]
+
+    def test_finished_returns_zero(self):
+        polls = [
+            [self.item("@1", "api", "busy", "s1")],
+            [self.item("@1", "api", "busy", "s1")],
+            [self.item("@1", "api", "idle", "s1")],
+        ]
+        code, out, err, sleeps, n = self.run_wait(polls)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "")
+        self.assertEqual(sleeps, [cli.WAIT_INTERVAL, cli.WAIT_INTERVAL])
+        self.assertEqual(n, 3)
+
+    def test_not_working_at_start_returns_right_away(self):
+        for status in ("idle", "unknown", "", None):
+            for extra_args in ((), ("--timeout", "0"), ("--timeout", "5")):
+                with self.subTest(status=status, extra_args=extra_args):
+                    code, out, err, sleeps, n = self.run_wait(
+                        [[self.item("@1", "api", status, "s1")]], extra_args=extra_args)
+                    self.assertEqual((code, out, err, sleeps, n), (0, "", "", [], 1))
+
+    def test_waiting_for_you_returns_its_own_code(self):
+        for status in ("waiting", "blocked"):
+            code, _, err, sleeps, n = self.run_wait([[self.item("@1", "api", status, "s1")]])
+            self.assertEqual(code, 2)
+            self.assertIn("waiting for you", err)
+            self.assertEqual((sleeps, n), ([], 1))
+        polls = [
+            [self.item("@1", "api", "busy", "s1")],
+            [self.item("@1", "api", "blocked", "s1")],
+        ]
+        code, _, err, sleeps, n = self.run_wait(polls)
+        self.assertEqual(code, 2)
+        self.assertEqual(sleeps, [cli.WAIT_INTERVAL])
+        self.assertEqual(n, 2)
+
+    def test_closed_session_returns_closed_code(self):
+        other = self.item("@2", "web", "idle", "s2")
+        closed = [
+            [self.item("@1", "api", "busy", "s1"), other],
+            [other],
+        ]
+        code, _, err, sleeps, _ = self.run_wait(closed)
+        self.assertEqual(code, 3)
+        self.assertIn("was closed", err)
+        self.assertEqual(sleeps, [cli.WAIT_INTERVAL])
+
+        dead = [
+            [self.item("@1", "api", "busy", "s1")],
+            [self.item("@1", "api", None, "s1", dead=True)],
+        ]
+        code, _, _, sleeps, _ = self.run_wait(dead)
+        self.assertEqual(code, 3)
+        self.assertEqual(sleeps, [cli.WAIT_INTERVAL])
+
+    def test_rename_while_waiting_follows_id_not_name(self):
+        polls = [
+            [self.item("@1", "api", "busy", "s1"), self.item("@2", "other", "idle", "s2")],
+            [self.item("@1", "backend", "busy", "s1"), self.item("@2", "api", "idle", "s2")],
+            [self.item("@1", "backend", "busy", "s1"), self.item("@2", "api", "idle", "s2")],
+            [self.item("@1", "backend", "idle", "s1"), self.item("@2", "api", "idle", "s2")],
+        ]
+        code, _, _, sleeps, n = self.run_wait(polls)
+        self.assertEqual(code, 0)
+        self.assertEqual(sleeps, [cli.WAIT_INTERVAL] * 3)
+        self.assertEqual(n, 4)
+
+    def test_follows_session_id_when_there_is_no_window_id(self):
+        def bare(name, status):
+            return [dict(name=name, dead=False, session={"sessionId": "s1", "status": status})]
+        polls = [bare("api", "busy"), bare("renamed", "busy"), bare("renamed", "idle")]
+        code, _, _, sleeps, _ = self.run_wait(polls)
+        self.assertEqual(code, 0)
+        self.assertEqual(sleeps, [cli.WAIT_INTERVAL, cli.WAIT_INTERVAL])
+
+    def test_matches_name_exactly_like_go(self):
+        code, _, err, sleeps, n = self.run_wait(
+            [[self.item("@1", "api", "busy", "s1"), self.item("@2", "api", "busy", "s2")]])
+        self.assertEqual(code, 1)
+        self.assertEqual(err.splitlines(), ["Several sessions match api:", "  api", "  api"])
+        self.assertEqual((sleeps, n), ([], 1))
+
+        both = [self.item("@1", "api", "busy", "s1"), self.item("@2", "api tests", "busy", "s2")]
+        code, _, err, sleeps, _ = self.run_wait([both], name="p")
+        self.assertEqual(code, 1)
+        self.assertEqual(err.splitlines(), ["Several sessions match p:", "  api", "  api tests"])
+        self.assertEqual(sleeps, [])
+
+        for missing in ("nope", "", " "):
+            code, _, err, sleeps, n = self.run_wait([both], name=missing)
+            self.assertEqual(code, 1)
+            self.assertIn("No session matches", err)
+            self.assertEqual((sleeps, n), ([], 1))
+
+        code, _, err, sleeps, _ = self.run_wait([both], name="else", extra=[{"name": "Elsewhere"}])
+        self.assertEqual((code, err, sleeps), (1, "Elsewhere isn't open in deckrail.\n", []))
+
+        # Unique part of a name is enough, just like `go`.
+        later = [self.item("@1", "api", "idle", "s1"), self.item("@2", "api tests", "idle", "s2")]
+        code, _, _, sleeps, _ = self.run_wait([both, later], name="tests")
+        self.assertEqual((code, sleeps), (0, [cli.WAIT_INTERVAL]))
+
+        weird = [self.item("@1", "a\x1b[31mred", "busy"), self.item("@2", "a\x07bell", "busy")]
+        code, _, err, sleeps, _ = self.run_wait([weird], name="a")
+        self.assertEqual(code, 1)
+        self.assertNotIn("\x1b", err)
+        self.assertNotIn("\x07", err)
+
+    def test_timeout_stops_waiting_without_oversleeping(self):
+        busy = [self.item("@1", "api", "busy", "s1")]
+        code, _, err, sleeps, n = self.run_wait([busy], extra_args=["--timeout", "2.5"])
+        self.assertEqual(code, 4)
+        self.assertEqual(sleeps, [1.0, 1.0, 0.5])
+        self.assertAlmostEqual(sum(sleeps), 2.5)
+        self.assertIn("Timed out after 2.5 seconds waiting for api.", err)
+        self.assertEqual(n, 4)
+
+        code, _, err, sleeps, n = self.run_wait([busy], extra_args=["--timeout", "0"])
+        self.assertEqual((code, sleeps, n), (4, [], 1))
+        self.assertIn("Timed out", err)
+
+    def test_negative_timeout_is_rejected_before_looking(self):
+        for bad in ("-1", "nan"):
+            code, _, err, sleeps, n = self.run_wait([], extra_args=["--timeout", bad])
+            self.assertEqual((code, sleeps, n), (1, [], 0))
+            self.assertIn("--timeout", err)
+
+    def test_ctrl_c_stops_without_a_traceback(self):
+        busy = [self.item("@1", "api", "busy", "s1")]
+        code, _, err, _, _ = self.run_wait([busy], interrupt_on_sleep=1)
+        self.assertEqual(code, 130)
+        self.assertIn("Stopped waiting for api.", err)
+        self.assertNotIn("Traceback", err)
+
+        for polls in ([busy, KeyboardInterrupt()], [KeyboardInterrupt()]):
+            code, _, err, _, _ = self.run_wait(polls)
+            self.assertEqual(code, 130)
+            self.assertNotIn("Traceback", err)
+
+
 class Focus(unittest.TestCase):
 
     def test_ghostty_focus(self):

@@ -294,9 +294,8 @@ def find(name, items):
     return []
 
 
-def go(name):
-    """Switch to a session from another terminal."""
-    attached, extra = claude.discover(claude.Processes())
+def match_one(name, attached, extra):
+    """The one item in `attached` matching `name`, or None after saying why on stderr."""
     print_any_name(sys.stdout)
     print_any_name(sys.stderr)
     found = find(name, attached)
@@ -304,15 +303,24 @@ def go(name):
         elsewhere = find(name, extra)
         print("%s isn't open in deckrail." % clean_text(str(elsewhere[0]["name"])) if len(elsewhere) == 1
               else "No session matches %s." % clean_text(name), file=sys.stderr)
-        return 1
+        return None
     if len(found) > 1:
         print("Several sessions match %s:" % clean_text(name), file=sys.stderr)
         for w in found:
             print("  " + clean_text(str(w["name"])), file=sys.stderr)
+        return None
+    return found[0]
+
+
+def go(name):
+    """Switch to a session from another terminal."""
+    attached, extra = claude.discover(claude.Processes())
+    chosen_item = match_one(name, attached, extra)
+    if chosen_item is None:
         return 1
-    chosen = clean_text(str(found[0]["name"]))
+    chosen = clean_text(str(chosen_item["name"]))
     # Name the session: with split view open, a bare window id can switch the other view.
-    if tmux.sessions("select-window", "-t", "%s:%s" % (tmux.MAIN_SESSION, found[0]["win"])).returncode:
+    if tmux.sessions("select-window", "-t", "%s:%s" % (tmux.MAIN_SESSION, chosen_item["win"])).returncode:
         print("Could not switch to %s." % chosen, file=sys.stderr)
         return 1
     if tmux.ui("list-clients").stdout.strip():
@@ -320,6 +328,54 @@ def go(name):
     else:
         print("deckrail isn't open. You'll see %s when you run deckrail." % chosen)
     return 0
+
+
+WAIT_INTERVAL = 1.0  # seconds between looks, so waiting uses next to no processor time
+
+
+def wait(name, timeout=None):
+    """Wait until a session stops working. The exit code says why (see README)."""
+    print_any_name(sys.stdout)
+    print_any_name(sys.stderr)
+    if timeout is not None and (timeout < 0 or timeout != timeout):
+        print("--timeout must be a number of 0 seconds or more.", file=sys.stderr)
+        return 1
+    label = clean_text(name)
+    try:
+        attached, extra = claude.discover(claude.Processes())
+        item = match_one(name, attached, extra)
+        if item is None:
+            return 1
+        label = clean_text(str(item["name"]))
+        win = item.get("win")
+        session_id = (item.get("session") or {}).get("sessionId")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            if win is not None:
+                current = next((w for w in attached if w.get("win") == win), None)
+            else:
+                current = next((w for w in attached
+                                if session_id and (w.get("session") or {}).get("sessionId") == session_id), None)
+            if current is None or current.get("dead"):
+                print("%s was closed." % label, file=sys.stderr)
+                return 3
+            status = str((current.get("session") or {}).get("status") or "")
+            if status in claude.NEEDS_YOU:
+                print("%s is waiting for you." % label, file=sys.stderr)
+                return 2
+            if status not in claude.WORKING:
+                return 0
+            if deadline is not None and time.monotonic() >= deadline:
+                print("Timed out after %g seconds waiting for %s." % (timeout, label), file=sys.stderr)
+                return 4
+            pause = WAIT_INTERVAL
+            if deadline is not None:
+                pause = min(pause, max(0.0, deadline - time.monotonic()))
+            time.sleep(pause)
+            attached, _ = claude.discover(claude.Processes())
+    except KeyboardInterrupt:
+        print("\nStopped waiting for %s." % label, file=sys.stderr)
+        return 130
 
 
 def status(as_json=False):
@@ -393,6 +449,10 @@ def main(argv=None):
     st.add_argument("--json", action="store_true", help="output as JSON")
     g = sub.add_parser("go", help="switch to a session from another terminal")
     g.add_argument("name", metavar="NAME", help="its name, or a part that only one session has")
+    w = sub.add_parser("wait", help="wait until a session stops working; exit code says why")
+    w.add_argument("name", metavar="NAME", help="its name, or a part that only one session has")
+    w.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                   help="stop waiting after this many seconds (default: no limit)")
     sub.add_parser("reload", help="restart the layout; sessions keep running")
     s = sub.add_parser("stop", help="end every session and quit")
     s.add_argument("-y", "--yes", action="store_true", help="don't ask")
@@ -407,6 +467,8 @@ def main(argv=None):
         return status(args.json)
     if args.command == "go":
         return go(args.name)
+    if args.command == "wait":
+        return wait(args.name, args.timeout)
     if args.command == "reload":
         return reload()
     if args.command == "stop":
