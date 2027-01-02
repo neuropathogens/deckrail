@@ -10,7 +10,7 @@ import threading
 import time
 import unicodedata
 
-from deckrail import claude, folders, restore, terminals, tmux, windows
+from deckrail import claude, clipboard, folders, restore, terminals, tmux, windows
 from deckrail.claude import NEEDS_YOU, WORKING
 from deckrail.settings import MODELS, PERMISSIONS, WIDTHS, Settings, shortcuts
 from deckrail.settings import SHORTCUTS as DEFAULT_KEYS
@@ -58,7 +58,7 @@ HELP = [
         "↑/k ↓/j select  w next", "Enter open  1-9 switch", "Space select/toggle",
         "b copy c mark r resume", "n new d same f pick", "N pick model  s shell",
         "e name x close t note", "* star  u mark unread", "m section  i bring in",
-        "J/K move  P saved", "Esc clear / to session", ", settings   / search",
+        "J/K move  P saved", "Esc clear / to session", ", settings C copy",
         "q quit  S save v split",
     ]),
     ("Settings", [
@@ -610,6 +610,27 @@ class Deck:
         if not claude.write_private_file(target, md):
             return self.say("Could not save file")
         self.say("Saved to " + short_path(target))
+
+    def copy_answer(self, r):
+        """Copy recorded assistant text without blocking the sidebar."""
+        if r.get("kind") == "shell":
+            return self.say("Shells have no answer")
+        sid = r.get("sid")
+        if not isinstance(sid, str) or not sid:
+            return self.say("No session id yet")
+
+        def copy_in_background():
+            path = claude.find_conversation(sid)
+            parsed = claude.read_conversation(path) if path else None
+            answer = claude.last_answer(parsed[1]) if parsed else ""
+            if not answer:
+                self.say("No answer yet")
+            elif not clipboard.copy(answer):
+                self.say("Clipboard unavailable or timed out")
+            else:
+                self.say("Copied last answer" + (" (still working)" if r.get("status") in WORKING else ""))
+
+        threading.Thread(target=copy_in_background, daemon=True).start()
 
     # ---- bringing in a session from another window ------------------------
     def bring(self, r):
@@ -1485,6 +1506,8 @@ class Deck:
             self.toggle_split(r)
         elif c == "S" and r:
             self.save_conversation(r)
+        elif c == "C" and r:
+            self.copy_answer(r)
         elif c == "i" and r:
             self.bring(r)
         elif c == "r":

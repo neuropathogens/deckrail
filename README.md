@@ -61,6 +61,10 @@ The Windows version is new. It is tested automatically with a stand-in for Claud
 
 ## Keys
 
+Press `C` in the sidebar to copy the selected session's latest recorded
+assistant answer as Markdown. Tool and thinking blocks are excluded. The
+sidebar reports when no answer or clipboard helper is available.
+
 From anywhere:
 
 | Key | Action |
