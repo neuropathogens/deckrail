@@ -271,7 +271,7 @@ class BringingIn(unittest.TestCase):
             pass
         self.now = 1000.0
         self.live = {self.PID: {"pid": self.PID, "sessionId": "abc-1", "startedAt": 5000000, "cwd": self.folder, "tty": "ttys001",
-                                "kind": "interactive", "entrypoint": "cli", "name": "api", "status": "idle"}}
+                                "kind": "interactive", "entrypoint": "cli", "name": "api", "nameSource": "user", "status": "idle"}}
         self.born = 4998000        # when the process with that number started
         self.ends = True           # whether it ends when asked to
         self.windows = []          # deckrail's own
@@ -311,8 +311,8 @@ class BringingIn(unittest.TestCase):
             self.opened.append(args)
             self.windows = [window("@9", 77)]
             return mock.Mock(stdout="@9\n", returncode=0)
-        if "@label" in args:
-            self.labels.append(args[-1])
+        if "@label" in args or "@carried" in args:
+            self.labels.append((args[-2], args[-1]))
         return mock.Mock(stdout="\n".join(self.windows), returncode=0)
 
     def poll(self, seconds=1):
@@ -340,11 +340,22 @@ class BringingIn(unittest.TestCase):
         self.assertEqual(args[args.index("-c") + 1], self.folder)
         self.assertEqual(list(args[-len(tmux.program("x")):]), tmux.program("/bin/claude", "--resume", "abc-1")[-len(tmux.program("x")):])
         self.assertNotIn("--fork-session", " ".join(args))
-        self.assertEqual(self.labels, ["api"])
+        self.assertEqual(self.labels, [("@label", "api")])
 
 
 class BringingInElsewhere(BringingIn):
     """macOS and Linux, where deckrail can ask a process to end."""
+
+    def test_only_a_name_someone_chose_is_kept_as_theirs(self):
+        first = self.live[self.PID]
+        for source, option in (("user", "@label"), ("auto", "@carried"), (None, "@carried")):
+            self.live[self.PID] = dict(first, nameSource=source)
+            self.windows, self.labels = [], []
+            self.poll()
+            self.deck.cursor = "p%d" % self.PID
+            self.deck.key("i")
+            self.poll()
+            self.assertEqual(self.labels, [(option, "api")])
 
     def test_an_idle_session(self):
         self.deck.key("i")
@@ -853,8 +864,9 @@ class Sessions(unittest.TestCase):
                 self.assertEqual(claude.Processes().tty({"pid": 1}), want)
 
 
-def window(win, pid, active="0", dead="0", kind="claude", job="", star="", section="", mark="", label="", note=""):
-    return sidebar.SEP.join([win, active, str(pid), dead, kind, job, star, section, mark, note.encode().hex(), label])
+def window(win, pid, active="0", dead="0", kind="claude", job="", star="", section="", mark="", label="", note="", carried=""):
+    return sidebar.SEP.join([win, active, str(pid), dead, kind, job, star, section, mark, note.encode().hex(),
+                             carried, label])
 
 
 class Rows(unittest.TestCase):
@@ -1659,6 +1671,21 @@ class Rows(unittest.TestCase):
             self.deck.key("d")
             new.assert_not_called()
         self.assertEqual(self.deck.msg, "Choose a session first")
+
+    def test_snapshot_keeps_what_the_person_gave_a_session(self):
+        live = [{"pid": 1, "sessionId": "abc", "cwd": "/project", "name": "by claude"}]
+        given = dict(star="1", section="Work", mark="\U0001f525", label="api", note="todo")
+        saved = {"cwd": "/project", "name": "api", "star": "1", "section": "Work", "mark": "\U0001f525",
+                 "label": "api", "note": "todo"}
+        with mock.patch.object(restore, "save") as save:
+            self.refresh([window("@1", 1, **given)], live)
+            self.assertEqual(save.call_args.args[0], {"abc": dict(saved, star=True)})
+            # The values can change while the session file can't be read, and be taken away again.
+            self.refresh([window("@1", 1, mark="blue")], [])
+            self.assertEqual(save.call_args.args[0], {"abc": {"cwd": "/project", "name": "api", "mark": "blue"}})
+            self.refresh([window("@1", 1, carried="by claude")], live)
+            self.assertEqual(save.call_args.args[0], {"abc": {"cwd": "/project", "name": "by claude"}})
+        self.assertEqual(self.deck.rows[0]["name"], "by claude")
 
     def test_session_note(self):
         text = "check |#| 'quotes' # ☕"
@@ -2782,6 +2809,34 @@ class RestoreTests(unittest.TestCase):
         with mock.patch("builtins.input", return_value="y"), mock.patch.object(claude, "command", return_value=["fake"]):
             restore.offer()
         server.sessions.assert_called_with("set", server.SCOPE, "-t", "main:", "@note", note.encode().hex())
+
+    def offered(self, item):
+        """The options set on the window of a session resumed from a saved entry."""
+        restore.save({"abc": item})
+        with mock.patch("deckrail.restore.tmux") as server, mock.patch("builtins.input", return_value="y"), \
+                mock.patch.object(claude, "command", return_value=["fake"]), \
+                mock.patch.object(claude, "live_sessions", return_value={}):
+            server.sessions.side_effect = lambda *args: mock.Mock(returncode=int(args[0] == "has-session"))
+            restore.offer()
+        return {call.args[-2]: call.args[-1] for call in server.sessions.call_args_list
+                if call.args[-2].startswith("@")}
+
+    def test_restore_star_section_mark_and_label(self):
+        family = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
+        for key, value, option in (("star", True, "1"), ("section", "My work", "My work"), ("mark", "blue", "blue"),
+                                   ("mark", family, family), ("label", "api", "api")):
+            self.assertEqual(self.offered(dict(self.item, **{key: value})), {"@" + key: option})
+
+    def test_a_session_without_any_of_them(self):
+        # The same entry an older version saved: its name is not taken for one the person chose.
+        self.assertEqual(self.offered(self.item), {})
+
+    def test_damaged_values_are_ignored(self):
+        for bad in (None, 7, ["x"], {"x": 1}, "", "  ", "a\nb", "a\u2028b", "a\0b", "a\x1bb", "a\ud800",
+                    "a" + claude.SEP + "b"):
+            self.assertEqual(self.offered(dict(self.item, section=bad, mark=bad, label=bad)), {}, repr(bad))
+        for bad in (None, False, 1, "1", "yes"):
+            self.assertEqual(self.offered(dict(self.item, star=bad)), {}, repr(bad))
 
     def test_private_atomic_snapshot(self):
         self.assertTrue(restore.save({"abc": self.item}))
