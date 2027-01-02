@@ -36,6 +36,8 @@ def start():
         os.environ.pop(name, None)
     cwd = os.getcwd()
     if tmux.ui("has-session", "-t", "deck").returncode:
+        if not tmux.WINDOWS:
+            tmux.sessions("kill-session", "-t", tmux.SPLIT_SESSION)
         restore.offer()
         size = shutil.get_terminal_size((160, 45))
         for args in (["new-session", "-d", "-s", "deck", "-c", cwd, "-x", str(size.columns),
@@ -60,8 +62,8 @@ def start():
 def main_pane():
     """The right-hand side: a client of the server that owns the sessions."""
     while True:
-        if tmux.sessions("has-session", "-t", "main").returncode:
-            r = tmux.sessions("new-session", "-d", "-s", "main", "-c", os.getcwd(),
+        if tmux.sessions("has-session", "-t", tmux.MAIN_SESSION).returncode:
+            r = tmux.sessions("new-session", "-d", "-s", tmux.MAIN_SESSION, "-c", os.getcwd(),
                               *claude.command(Settings()))
             if r.returncode:
                 print("Could not start a session: " + r.stderr.strip())
@@ -69,8 +71,15 @@ def main_pane():
                 continue
             tmux.load_common("s")
             tmux.sessions("set", "-s", "copy-command", tmux.copy_command())
-        subprocess.call(tmux.command("s") + ["attach", "-t", "main"], env=tmux.clean_env())
+        subprocess.call(tmux.command("s") + ["attach", "-t", tmux.MAIN_SESSION], env=tmux.clean_env())
         time.sleep(1)
+
+
+def split_pane():
+    """Optional second session pane attached to the grouped split session."""
+    if tmux.WINDOWS or tmux.sessions("has-session", "-t", tmux.SPLIT_SESSION).returncode:
+        return 0
+    return subprocess.call(tmux.command("s") + ["attach", "-t", tmux.SPLIT_SESSION], env=tmux.clean_env())
 
 
 def log_path():
@@ -152,6 +161,53 @@ def clean_text(value):
     return "".join(c for c in value if c.isprintable())
 
 
+def print_any_name(stream):
+    """Names can hold characters that the terminal's encoding can't."""
+    if hasattr(stream, "reconfigure") and (stream.encoding or "").lower() not in ("utf-8", "utf8"):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def find(name, items):
+    """The items that match a name best: exactly, then in another case, then in part."""
+    name = clean_text(name).strip()
+    names = [clean_text(str(item["name"])).strip() for item in items]
+    for match in (lambda n: n == name,
+                  lambda n: n.casefold() == name.casefold(),
+                  lambda n: name.casefold() in n.casefold()):
+        found = [item for item, n in zip(items, names) if name and match(n)]
+        if found:
+            return found
+    return []
+
+
+def go(name):
+    """Switch to a session from another terminal."""
+    attached, extra = claude.discover(claude.Processes())
+    print_any_name(sys.stdout)
+    print_any_name(sys.stderr)
+    found = find(name, attached)
+    if not found:
+        elsewhere = find(name, extra)
+        print("%s isn't open in deckrail." % clean_text(str(elsewhere[0]["name"])) if len(elsewhere) == 1
+              else "No session matches %s." % clean_text(name), file=sys.stderr)
+        return 1
+    if len(found) > 1:
+        print("Several sessions match %s:" % clean_text(name), file=sys.stderr)
+        for w in found:
+            print("  " + clean_text(str(w["name"])), file=sys.stderr)
+        return 1
+    chosen = clean_text(str(found[0]["name"]))
+    # Name the session: with split view open, a bare window id can switch the other view.
+    if tmux.sessions("select-window", "-t", "%s:%s" % (tmux.MAIN_SESSION, found[0]["win"])).returncode:
+        print("Could not switch to %s." % chosen, file=sys.stderr)
+        return 1
+    if tmux.ui("list-clients").stdout.strip():
+        tmux.ui("select-pane", "-t", "deck:0.1")
+    else:
+        print("deckrail isn't open. You'll see %s when you run deckrail." % chosen)
+    return 0
+
+
 def status(as_json=False):
     """List running sessions without opening the sidebar or changing any files."""
     attached, extra = claude.discover(claude.Processes())
@@ -164,8 +220,7 @@ def status(as_json=False):
         {"name": str(e["name"]), "status": str(e["session"].get("status") or "unknown")}
         for e in extra
     )
-    if hasattr(sys.stdout, "reconfigure") and (sys.stdout.encoding or "").lower() not in ("utf-8", "utf8"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    print_any_name(sys.stdout)
     if as_json:
         print(json.dumps(items, ensure_ascii=False))
     else:
@@ -176,6 +231,8 @@ def status(as_json=False):
 
 def reload():
     tmux.ui("kill-server")
+    if not tmux.WINDOWS:
+        tmux.sessions("kill-session", "-t", tmux.SPLIT_SESSION)
     print("Layout stopped, sessions still running. Run deckrail to reopen it.")
 
 
@@ -196,7 +253,7 @@ def stop(yes):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    internal = {"_sidebar": sidebar_pane, "_main": main_pane}
+    internal = {"_sidebar": sidebar_pane, "_main": main_pane, "_split": split_pane}
     if argv and argv[0] in internal:
         return internal[argv[0]]()
     p = argparse.ArgumentParser(prog="deckrail", description="Many Claude Code sessions in one terminal window.")
@@ -205,6 +262,8 @@ def main(argv=None):
     sub.add_parser("doctor", help="check setup and report problems without changing anything")
     st = sub.add_parser("status", help="list running sessions without opening deckrail")
     st.add_argument("--json", action="store_true", help="output as JSON")
+    g = sub.add_parser("go", help="switch to a session from another terminal")
+    g.add_argument("name", metavar="NAME", help="its name, or a part that only one session has")
     sub.add_parser("reload", help="restart the layout; sessions keep running")
     s = sub.add_parser("stop", help="end every session and quit")
     s.add_argument("-y", "--yes", action="store_true", help="don't ask")
@@ -217,6 +276,8 @@ def main(argv=None):
         return 1
     if args.command == "status":
         return status(args.json)
+    if args.command == "go":
+        return go(args.name)
     if args.command == "reload":
         return reload()
     if args.command == "stop":

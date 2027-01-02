@@ -54,7 +54,7 @@ deckrail
 
 Use `Alt` wherever this page says `⌥`. Differences from macOS and Linux:
 
-- Sessions running in other terminal windows aren't listed.
+- deckrail can't switch to a session in another terminal window, or end it. To bring one in with `i`, you close it yourself.
 - A session that exits with an error closes instead of showing `×`.
 
 The Windows version is new. It is tested automatically with a stand-in for Claude Code, so please [report](https://github.com/neuropathogens/deckrail/issues) anything that goes wrong in real use.
@@ -80,8 +80,10 @@ In the sidebar:
 | `P` | open saved starting points |
 | `d` | new session in the selected session's folder |
 | `b` | branch: open a copy of the selected conversation, leaving the original running |
+| `v` | open the selected session side by side, switch the second view, or press again on it to close (sessions keep running) |
 | `S` | save the selected conversation as a Markdown file |
 | `r` | resume an earlier session |
+| `i` | bring in a session from **Other windows** |
 | `s` | open a shell |
 | `e` / `x` | rename / close |
 | `w` | open the next session waiting for you, or else unread |
@@ -98,7 +100,7 @@ In the sidebar:
 | `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |
 | `q` | quit; sessions keep running |
 
-After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json. Running sessions are skipped. Running `deckrail stop` clears the list. Recent folders for `f` are saved privately in folders.json beside config.json.
+After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json, with each session's note, star, section and mark. A resumed session gets these back, and the name you gave it with `e`. Running sessions are skipped. Running `deckrail stop` clears the list. Recent folders for `f` are saved privately in folders.json beside config.json.
 
 ### Saved starting points
 
@@ -159,6 +161,7 @@ Settings are saved in `~/.config/deckrail/config.json`. You can add your own the
 - `deckrail`: open, or come back to running sessions
 - `deckrail status`: list running sessions with status and name, even when deckrail is closed (missing status shows as `unknown`)
 - `deckrail status --json`: print running sessions as a JSON array of `name` and `status` objects (`[]` when none)
+- `deckrail go NAME`: switch to a session from another terminal. Part of the name is enough if only one session has it, and case doesn't matter. If deckrail is closed, you'll see that session when you open it. Exits 1 and changes nothing when no session or several match.
 - `deckrail doctor`: check tmux, Claude Code, settings and the sidebar crash log without starting sessions or changing files
 - `deckrail reload`: restart the layout without touching sessions
 - `deckrail stop`: end every session and quit
@@ -172,6 +175,8 @@ Set `DECKRAIL_CLAUDE` if `claude` isn't on your PATH. If the sidebar crashes it 
 deckrail runs two private tmux servers: one owns your sessions, the other draws the layout. It doesn't read or change your tmux config or your own tmux sessions.
 
 Status comes from the files Claude Code keeps in `~/.claude/sessions`. deckrail only reads them, and sends nothing over the network. That format is undocumented, so a Claude Code update could break the status marks. If that happens, please open an issue.
+
+In **Other windows**, `i` brings a session into deckrail: the same conversation, in the same folder, with the same name. It can only run in one place, so deckrail asks first, then asks the other one to end and resumes it here once it's gone. On Windows you close it yourself, and deckrail opens it after that. Press `Esc` to stop waiting. On Windows, going to another session here stops it too. A session that's working or waiting for an answer is left alone. So is one that doesn't end within 10 seconds: it's never ended by force. If the conversation can't be opened here, the message shows the command that gets it back.
 
 In **Other windows**, Enter focuses a session in macOS Terminal, iTerm2, Ghostty, Konsole, or kitty.
 Konsole tab selection needs `busctl`. Raising the Konsole window also needs
