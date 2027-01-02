@@ -43,7 +43,7 @@ HELP = [
         "1-9 switch  r resume", "n new  d same  f pick", "N pick model  s shell",
         "e name x close t note", "* star  u mark unread", "m section  c mark",
         "J/K move down/up", "Esc clear / to session", ", settings   / search",
-        "q quit (keep sessions)",
+        "q quit   S save .md",
     ]),
     ("Settings", [
         "↑/k ↓/j  select", "←/h →/l  change",
@@ -196,6 +196,20 @@ def complete_folder(text):
     return head + matches[0][:len(shared)] if len(shared) > len(prefix) else text
 
 
+def short_path(path):
+    """Replace the user's home prefix with ~ when inside it."""
+    folder = os.path.normpath(path)
+    home = os.path.normpath(os.path.expanduser("~"))
+    try:
+        # Compare whole path components, not a prefix such as /home/me-other.
+        if os.path.normcase(os.path.commonpath((home, folder))) == os.path.normcase(home):
+            relative = os.path.relpath(folder, home)
+            return "~" if relative == "." else os.path.join("~", relative)
+    except ValueError:  # relative path or a different Windows drive
+        pass
+    return folder
+
+
 def ordered(sections, saved):
     """Section names in display order: as the user arranged them, new ones in their usual place."""
     custom = [s for s in sections if s != STARRED and s not in BUILT_IN]
@@ -339,15 +353,7 @@ class Deck:
             return "name", row["name"]
         cwd = row.get("cwd")
         if isinstance(cwd, str) and cwd:
-            folder = os.path.normpath(cwd)
-            home = os.path.normpath(os.path.expanduser("~"))
-            try:
-                # Compare whole path components, not a prefix such as /home/me-other.
-                if os.path.normcase(os.path.commonpath((home, folder))) == os.path.normcase(home):
-                    relative = os.path.relpath(folder, home)
-                    folder = "~" if relative == "." else os.path.join("~", relative)
-            except ValueError:  # relative path or a different Windows drive
-                pass
+            folder = short_path(cwd)
             if query in folder.casefold():
                 return "folder", folder
         branch = row.get("branch")
@@ -416,6 +422,42 @@ class Deck:
             self.say("No such folder")
         else:
             self.open_window(claude.command(self.settings, "--resume", sid, "--fork-session"), cwd=cwd)
+
+    def save_conversation(self, r):
+        """Save the selected session's conversation as a private Markdown file."""
+        sid = r.get("sid")
+        if r.get("kind") == "shell":
+            return self.say("Shells have no conversation")
+        if not isinstance(sid, str) or not sid:
+            return self.say("No session id yet")
+        conv_path = claude.find_conversation(sid)
+        if not conv_path:
+            return self.say("Conversation not found")
+        parsed = claude.read_conversation(conv_path)
+        if parsed is None:
+            return self.say("Can't read conversation")
+        meta, turns = parsed
+        cwd = r.get("cwd") or meta.get("cwd") or ""
+        base_dir = cwd if isinstance(cwd, str) and os.path.isdir(cwd) else self.cwd()
+        suggestion = short_path(os.path.join(base_dir, claude.suggest_filename(r.get("name") or "conversation")))
+        answer = self.ask("Save as", suggestion)
+        if not answer:
+            return
+        target = os.path.expanduser(answer)
+        if not os.path.isabs(target):
+            target = os.path.join(base_dir, target)
+        target = os.path.normpath(target)
+        if os.path.isdir(target):
+            return self.say("That is a folder")
+        if os.path.exists(target):
+            confirm = self.ask("File exists. Overwrite? [y/N]")
+            if not confirm or confirm.strip().lower() not in ("y", "yes"):
+                return self.say("Not saved")
+        date_str = claude.format_date(meta.get("timestamp"), conv_path)
+        md = claude.format_conversation_markdown(r.get("name") or "Conversation", cwd, date_str, turns)
+        if not claude.write_private_file(target, md):
+            return self.say("Could not save file")
+        self.say("Saved to " + short_path(target))
 
     def option(self, r, name, value):
         """Set or, with an empty value, clear a tmux option that stays with the session."""
@@ -883,7 +925,7 @@ class Deck:
                 self.close_sessions(targets)
         elif r and "header" in r and c == "e":
             self.rename_section(r["header"])
-        elif r and "header" in r and isinstance(c, str) and c in "x*mdcbt":
+        elif r and "header" in r and isinstance(c, str) and c in "x*mdcbtS":
             self.say("Choose a session first")
         elif c in ("*", "m", "c", "t") and r:
             if not r["win"]:
@@ -921,6 +963,8 @@ class Deck:
                 self.new(cwd)
         elif c == "b" and r:
             self.branch(r)
+        elif c == "S" and r:
+            self.save_conversation(r)
         elif c == "r":
             self.open_window(claude.command(self.settings, "--resume"), kind="resume")
         elif c == "s":
