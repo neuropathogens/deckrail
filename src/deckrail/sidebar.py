@@ -9,7 +9,7 @@ import unicodedata
 
 from deckrail import claude, folders, restore, terminals, tmux, windows
 from deckrail.claude import NEEDS_YOU, WORKING
-from deckrail.settings import MODELS, PERMISSIONS, WIDTHS, Settings
+from deckrail.settings import MODELS, ORDERS, PERMISSIONS, WIDTHS, Settings
 
 if tmux.WINDOWS:
     from deckrail import wincurses as curses
@@ -54,7 +54,7 @@ if tmux.WINDOWS:
     HINTS = [t.replace("⌥", "Alt+") for t in HINTS]
     HELP = [(title, [t.replace("⌥", "Alt+") for t in lines]) for title, lines in HELP]
 SETTINGS = [("title", "Name"), ("theme", "Theme"), ("permissions", "New session permissions"),
-            ("width", "Width"), ("hints", "Key hints"), ("branch", "Git branch")]
+            ("width", "Width"), ("hints", "Key hints"), ("branch", "Git branch"), ("order", "Order")]
 if sys.platform in ("darwin", "linux", "win32"):
     SETTINGS.append(("notifications", "Desktop notifications"))
 OPTIONS = [("model", list(MODELS)), ("permissions", list(PERMISSIONS))]  # for one new session
@@ -226,6 +226,8 @@ class Deck:
         self.selected = set()
         self.last = {}          # key -> previous status
         self.waiting_since = {} # key -> monotonic time when its current attention status began
+        self.status_since = {}  # key -> monotonic time when its current status began
+        self.recent_frozen = None  # recent-activity order frozen while the sidebar has focus
         self.titled = None      # number of waiting sessions in the terminal title
         self.branch_cache = {}  # cwd -> (time, branch)
         self.remembered = {}
@@ -285,6 +287,11 @@ class Deck:
             r["key"]: (self.waiting_since.get(r["key"], now)
                        if r["status"] == self.last.get(r["key"]) else now)
             for r in rows if r["status"] in NEEDS_YOU
+        }
+        self.status_since = {
+            r["key"]: (self.status_since.get(r["key"], now)
+                       if r["status"] == self.last.get(r["key"]) else now)
+            for r in rows
         }
         for r in rows:
             before = self.last.get(r["key"])
@@ -352,11 +359,32 @@ class Deck:
             return "branch", branch
         return None
 
+    def _recent_order(self):
+        """Every session key, most recently status-changed first."""
+        return [r["key"] for r in sorted(
+            self.rows, key=lambda r: self.status_since.get(r["key"], 0), reverse=True)]
+
     def arrange(self):
         """Work out what is visible. A collapsed section still shows rows that need attention."""
         self.nav = []
+        recent = self.settings["order"] == "recent"
+        frozen = None
+        if recent and self.focused:
+            # Keep the order still while the user is moving through the
+            # sidebar; rows must not jump out from under the cursor.
+            if self.recent_frozen is None:
+                self.recent_frozen = self._recent_order()
+            frozen = {key: i for i, key in enumerate(self.recent_frozen)}
+        else:
+            self.recent_frozen = None
         for name in self.sections:
             matches = [r for r in self.rows if r["section"] == name and self.search_match(r)]
+            if recent:
+                if frozen is not None:
+                    # Sessions new since the freeze go after the frozen ones.
+                    matches.sort(key=lambda r: frozen.get(r["key"], len(frozen)))
+                else:
+                    matches.sort(key=lambda r: self.status_since.get(r["key"], 0), reverse=True)
             if self.search and not matches:
                 continue
             closed = name in self.settings["collapsed"] and not self.search
@@ -520,6 +548,8 @@ class Deck:
                 # Sections with no sessions right now keep their saved place at the end.
                 self.settings["sections"] = names + [s for s in self.settings["sections"] if s not in names]
             return
+        if self.settings["order"] == "recent":
+            return self.say("Ordered by recent activity — switch Order to As arranged in Settings to move sessions")
         group = [r for r in self.rows if r["section"] == item["section"] and r["win"]]
         i = next((n for n, r in enumerate(group) if r["key"] == item["key"]), None)
         if i is None:
@@ -538,7 +568,8 @@ class Deck:
         elif name in ("hints", "branch", "notifications"):
             self.settings[name] = not self.settings[name]
         else:
-            options = {"theme": list(self.settings.themes()), "permissions": list(PERMISSIONS), "width": WIDTHS}[name]
+            options = {"theme": list(self.settings.themes()), "permissions": list(PERMISSIONS),
+                       "width": WIDTHS, "order": list(ORDERS)}[name]
             now = self.settings[name]
             i = options.index(now) if now in options else 0
             self.settings[name] = options[(i + step) % len(options)]
@@ -551,6 +582,8 @@ class Deck:
         v = self.settings[name]
         if name == "permissions":
             return PERMISSIONS[v][1]
+        if name == "order":
+            return ORDERS[v]
         if name == "notifications":
             return "On" if v else "Off"
         if name in ("hints", "branch"):

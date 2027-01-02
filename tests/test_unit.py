@@ -1399,6 +1399,54 @@ class Rows(unittest.TestCase):
         self.refresh(windows, [])
         self.assertEqual(self.deck.sections, ["Sessions", "Work"])
 
+    def test_recent_order_sorts_within_section_by_status_change(self):
+        self.refresh([window("@1", 1, label="a"), window("@2", 2, label="b"),
+                      window("@3", 3, label="c")], [])
+        self.deck.settings["order"] = "recent"
+        self.deck.status_since = {"@1": 30, "@2": 10, "@3": 20}
+        self.deck.arrange()
+        self.assertEqual(self.visible(), ["Sessions", "a", "c", "b"])
+
+    def test_recent_order_does_not_jump_while_focused(self):
+        wins = [window("@1", 1, label="a"), window("@2", 2, label="b"),
+                window("@3", 3, label="c")]
+        self.refresh(wins, [])
+        self.deck.settings["order"] = "recent"
+        self.deck.status_since = {"@1": 10, "@2": 30, "@3": 20}
+        self.deck.focused = True
+        self.deck.arrange()
+        self.assertEqual(self.visible(), ["Sessions", "b", "c", "a"])
+        # A status change elsewhere must not reorder rows under the cursor.
+        self.deck.status_since = {"@1": 100, "@2": 30, "@3": 20}
+        self.deck.arrange()
+        self.assertEqual(self.visible(), ["Sessions", "b", "c", "a"])
+        # A brand new session goes after the frozen ones, still in place.
+        self.refresh(wins + [window("@4", 4, label="d")], [])
+        self.assertEqual(self.visible(), ["Sessions", "b", "c", "a", "d"])
+        # Leaving the sidebar lets the new order take over.
+        self.deck.focused = False
+        self.deck.arrange()
+        self.assertEqual(self.visible()[1], "d")
+
+    def test_recent_order_blocks_session_moves_and_switching_back_restores_arranged(self):
+        self.refresh([window("@1", 1, label="a"), window("@2", 2, label="b")], [])
+        self.deck.change("order", 1)
+        self.assertEqual(self.deck.value("order"), "Recent activity")
+        self.deck.status_since = {"@1": 10, "@2": 30}
+        self.deck.arrange()
+        self.assertEqual(self.visible(), ["Sessions", "b", "a"])
+
+        item = next(r for r in self.deck.rows if r["key"] == "@1")
+        with mock.patch.object(tmux, "sessions") as sessions:
+            self.deck.shift(item, 1)
+        sessions.assert_not_called()
+        self.assertIn("recent activity", self.deck.msg)
+
+        self.deck.change("order", 1)
+        self.assertEqual(self.deck.value("order"), "As arranged")
+        self.deck.arrange()
+        self.assertEqual(self.visible(), ["Sessions", "a", "b"])
+
     def test_new_sections_get_their_usual_place(self):
         self.assertEqual(sidebar.ordered(["Sessions", "Work", "Starred", "Shells"], ["Shells", "Sessions"]),
                          ["Starred", "Work", "Shells", "Sessions"])
@@ -1653,6 +1701,15 @@ class Preferences(unittest.TestCase):
         s = self.load('{"width": 20, "permissions": "yolo"}')
         self.assertIn("permissions", sidebar.fit(" " + s.warning, s["width"] - 1))
         self.assertEqual(s.claude_args(), [])
+
+    def test_order_setting_defaults_to_arranged_and_validates(self):
+        self.assertEqual(self.load("{}")["order"], "arranged")
+        recent = self.load('{"order": "recent"}')
+        self.assertEqual(recent["order"], "recent")
+        self.assertEqual(recent.warning, "")
+        bad = self.load('{"order": "alphabetical"}')
+        self.assertEqual(bad["order"], "arranged")
+        self.assertEqual(bad.warning, "order ignored")
 
     def test_valid_and_missing_settings_do_not_warn(self):
         for text in ("{}", '{"width": 48, "hints": false}', '{"unknown": 0}'):
