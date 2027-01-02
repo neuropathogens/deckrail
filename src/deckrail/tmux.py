@@ -84,6 +84,33 @@ def ui(*args):
     return run(*command("ui"), *args)
 
 
+def parse_client_focus(output):
+    """Return whether any attached terminal is focused, or None if unknown."""
+    clients = []
+    for line in output.splitlines():
+        fields = line.split("|", 1)
+        if len(fields) != 2:
+            return None
+        features, flags = (set(field.split(",")) for field in fields)
+        if "control-mode" in flags or "attached" not in flags:
+            continue
+        if "focus" not in features:
+            clients.append(None)
+        else:
+            clients.append("focused" in flags)
+    if True in clients:
+        return True
+    if not clients or None in clients:
+        return None
+    return False
+
+
+def client_focused():
+    """Read terminal focus for the UI session when tmux can report it."""
+    result = ui("list-clients", "-t", "deck", "-F", "#{client_termfeatures}|#{client_flags}")
+    return parse_client_focus(result.stdout) if result.returncode == 0 else None
+
+
 def detach():
     """Close the window deckrail is open in. The sessions keep running."""
     def windows():
