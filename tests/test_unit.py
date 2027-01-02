@@ -694,6 +694,8 @@ class Rows(unittest.TestCase):
         self.assertIn("N pick model", "\n".join(lines))
         self.assertIn("Alt+1-9 switch session" if tmux.WINDOWS else "⌥1-9 switch session", lines)
         self.assertIn("J/K move down/up", lines)
+        self.assertIn("Space select/toggle", lines)
+        self.assertIn("Esc clear / to session", lines)
         self.assertIn("Esc or , or q  back", lines)
         self.assertNotIn("…", "".join(lines))
         with mock.patch.object(self.deck, "to_main") as focus:
@@ -1408,6 +1410,141 @@ class Rows(unittest.TestCase):
             git.assert_not_called()
         self.deck.change("branch", 1)
         self.assertTrue(self.deck.settings["branch"])
+
+    def test_space_selects_sessions_toggles_sections_and_skips_other_windows(self):
+        self.refresh([window("@1", 1, label="One")], [{"pid": 2, "tty": "ttys009", "cwd": "/tmp"}])
+        self.deck.cursor = "@1"
+        self.deck.key(" ")
+        self.assertEqual(self.deck.selected, {"@1"})
+        self.deck.key(" ")
+        self.assertEqual(self.deck.selected, set())
+
+        self.deck.cursor = "section:Sessions"
+        self.deck.key(" ")
+        self.assertIn("Sessions", self.deck.settings["collapsed"])
+        self.assertEqual(self.deck.selected, set())
+
+        other = next(r for r in self.deck.rows if not r["win"])
+        self.deck.cursor = other["key"]
+        self.deck.key(" ")
+        self.assertEqual(self.deck.selected, set())
+        self.assertEqual(self.deck.msg, "Only sessions opened here")
+
+    def test_esc_clears_selection_before_moving_to_session(self):
+        self.refresh([window("@1", 1, label="One"), window("@2", 2, label="Two")], [])
+        self.deck.selected = {"@1", "@2"}
+        with mock.patch.object(self.deck, "to_main") as to_main:
+            self.deck.key("\x1b")
+            to_main.assert_not_called()
+            self.assertEqual(self.deck.selected, set())
+            self.deck.key("\x1b")
+            to_main.assert_called_once()
+
+    def test_selected_rows_are_marked_without_color(self):
+        self.refresh([window("@1", 1, label="Alpha"), window("@2", 2, label="Beta")], [])
+        self.deck.selected = {"@1"}
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (24, 30)
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        drawn = {}
+        for call in self.deck.scr.addstr.call_args_list:
+            y, x, text = call.args[:3]
+            drawn.setdefault(y, []).append((x, text))
+        rows = ["".join(text for _, text in sorted(items)) for _, items in sorted(drawn.items())]
+        alpha_line = next(line for line in rows if "Alpha" in line)
+        beta_line = next(line for line in rows if "Beta" in line)
+        self.assertTrue(alpha_line.startswith("✓"))
+        self.assertFalse(beta_line.startswith("✓"))
+
+    def test_selected_session_that_disappears_drops_out(self):
+        self.refresh([window("@1", 1, label="One"), window("@2", 2, label="Two")], [])
+        self.deck.selected = {"@1", "@2"}
+        self.refresh([window("@1", 1, label="One")], [])
+        self.assertEqual(self.deck.selected, {"@1"})
+
+    def test_star_and_move_act_on_all_selected(self):
+        self.refresh([window("@1", 1, label="One"), window("@2", 2, star="1", label="Two")], [])
+        self.deck.selected = {"@1", "@2"}
+        self.deck.cursor = "section:Sessions"
+        with mock.patch.object(tmux, "sessions") as tm:
+            self.deck.key("*")
+        self.assertEqual(tm.call_args_list, [
+            mock.call("set", tmux.SCOPE, "-t", "@2", "@star", "1"),
+            mock.call("set", tmux.SCOPE, "-t", "@1", "@star", "1"),
+        ])
+
+        self.refresh([window("@1", 1, star="1", label="One"), window("@2", 2, star="1", label="Two")], [])
+        with mock.patch.object(tmux, "sessions") as tm:
+            self.deck.key("*")
+        self.assertEqual(tm.call_args_list, [
+            mock.call("set", tmux.SCOPE + "u", "-t", "@1", "@star"),
+            mock.call("set", tmux.SCOPE + "u", "-t", "@2", "@star"),
+        ])
+
+        with mock.patch.object(self.deck, "ask", return_value="Work") as ask, \
+             mock.patch.object(tmux, "sessions") as tm:
+            self.deck.key("m")
+        ask.assert_called_once()
+        self.assertEqual(tm.call_args_list, [
+            mock.call("set", tmux.SCOPE, "-t", "@1", "@section", "Work"),
+            mock.call("set", tmux.SCOPE + "u", "-t", "@1", "@star"),
+            mock.call("set", tmux.SCOPE, "-t", "@2", "@section", "Work"),
+            mock.call("set", tmux.SCOPE + "u", "-t", "@2", "@star"),
+        ])
+
+    def test_close_several_with_one_answer(self):
+        self.refresh([window("@1", 1, label="One"), window("@2", 2, label="Two"),
+                      window("@3", 3, label="Three")], [{"pid": 1, "status": "busy"}])
+        self.deck.selected = {"@1", "@2"}
+        self.deck.remembered = {
+            "@1": ("s1", {"cwd": "/a", "name": "One"}),
+            "@2": ("s2", {"cwd": "/b", "name": "Two"}),
+            "@3": ("s3", {"cwd": "/c", "name": "Three"}),
+        }
+        with mock.patch.object(self.deck, "ask", return_value="y") as ask, \
+             mock.patch.object(tmux, "sessions", return_value=mock.Mock(returncode=0)) as tm, \
+             mock.patch.object(sidebar.restore, "save") as save:
+            self.deck.key("x")
+        ask.assert_called_once()
+        prompt = ask.call_args.args[0]
+        self.assertIn("2", prompt)
+        self.assertIn("1 working", prompt)
+        self.assertEqual(tm.call_args_list, [
+            mock.call("kill-window", "-t", "@1"),
+            mock.call("kill-window", "-t", "@2"),
+        ])
+        self.assertEqual(self.deck.selected, set())
+        self.assertEqual(list(self.deck.remembered), ["@3"])
+        save.assert_called_once_with({"s3": {"cwd": "/c", "name": "Three"}})
+
+    def test_close_several_answering_no(self):
+        self.refresh([window("@1", 1, label="One"), window("@2", 2, label="Two")], [])
+        self.deck.selected = {"@1", "@2"}
+        self.deck.remembered = {"@1": ("s1", {"cwd": "/a", "name": "One"})}
+        with mock.patch.object(self.deck, "ask", return_value="n") as ask, \
+             mock.patch.object(tmux, "sessions") as tm:
+            self.deck.key("x")
+        ask.assert_called_once()
+        tm.assert_not_called()
+        self.assertEqual(self.deck.selected, {"@1", "@2"})
+        self.assertIn("@1", self.deck.remembered)
+
+    def test_close_several_when_one_fails(self):
+        self.refresh([window("@1", 1, label="One"), window("@2", 2, label="Two")], [])
+        self.deck.selected = {"@1", "@2"}
+        self.deck.remembered = {
+            "@1": ("s1", {"cwd": "/a", "name": "One"}),
+            "@2": ("s2", {"cwd": "/b", "name": "Two"}),
+        }
+        with mock.patch.object(self.deck, "ask", return_value="y"), \
+             mock.patch.object(tmux, "sessions", side_effect=[mock.Mock(returncode=0), mock.Mock(returncode=1)]), \
+             mock.patch.object(sidebar.restore, "save") as save:
+            self.deck.key("x")
+        self.assertEqual(self.deck.selected, {"@2"})
+        self.assertEqual(list(self.deck.remembered), ["@2"])
+        save.assert_called_once_with({"s2": {"cwd": "/b", "name": "Two"}})
+        self.assertEqual(self.deck.msg, "Couldn't close 1 session")
 
 
 class Notifications(unittest.TestCase):

@@ -87,7 +87,8 @@ In the sidebar:
 | `*` | star, which moves it to the top |
 | `m` | move to a section you name |
 | `J` `K` | move the session or section down / up |
-| `Enter` on a section | collapse or expand it |
+| `Space` | select or unselect a session (`x`, `*` and `m` act on all selected; `Esc` clears) |
+| `Enter` or `Space` on a section | collapse or expand it |
 | `,` | settings (including Git branch display) |
 | `/` | filter by name, folder (`~` for home) or visible Git branch; Enter prefers a name match, ↑/↓ choose, Esc clears |
 | `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |

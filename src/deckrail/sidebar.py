@@ -39,10 +39,10 @@ HELP = [
         "⌥1-9 switch session", "⌥n   new session", "⌥s   toggle focus",
     ]),
     ("Sidebar", [
-        "↑/k ↓/j select  w next", "Enter    open/toggle", "Space toggle  b copy",
+        "↑/k ↓/j select  w next", "Enter open  b copy", "Space select/toggle",
         "1-9 switch  r resume", "n new  d same  f pick", "N pick model  s shell",
         "e rename   x close", "* star  u mark unread", "m section  c mark",
-        "J/K move down/up", "Esc/Tab/→ to session", ", settings   / search",
+        "J/K move down/up", "Esc clear / to session", ", settings   / search",
         "q quit (keep sessions)",
     ]),
     ("Settings", [
@@ -186,6 +186,7 @@ class Deck:
         self.focused = False
         self.unread = set()
         self.manual_unread = set()
+        self.selected = set()
         self.last = {}          # key -> previous status
         self.waiting_since = {} # key -> monotonic time when its current attention status began
         self.titled = None      # number of waiting sessions in the terminal title
@@ -262,6 +263,7 @@ class Deck:
         self.last = {r["key"]: r["status"] for r in rows}
         self.unread &= set(self.last)
         self.manual_unread &= set(self.last)
+        self.selected &= {r["key"] for r in rows if r["win"]}
         self.rows = rows
         self.update_title()
         self.arrange()
@@ -378,8 +380,11 @@ class Deck:
         tmux.sessions("set", tmux.SCOPE, "-t", r["win"], name, value) if value else \
             tmux.sessions("set", tmux.SCOPE + "u", "-t", r["win"], name)
 
-    def star(self, r):
-        self.option(r, "@star", "" if r["star"] else "1")
+    def star(self, rows):
+        rows = [rows] if isinstance(rows, dict) else rows
+        value = "" if all(r["star"] for r in rows) else "1"
+        for r in rows:
+            self.option(r, "@star", value)
 
     def mark_display(self, mark):
         """Return (glyph, color_pair_id) for a session mark."""
@@ -399,15 +404,47 @@ class Deck:
             value = value.lower()
         self.option(r, "@mark", value)
 
-    def move_to_section(self, r):
-        name = self.ask("Section (blank = none)", r["custom"])
+    def move_to_section(self, rows):
+        rows = [rows] if isinstance(rows, dict) else rows
+        customs = {r["custom"] for r in rows}
+        initial = next(iter(customs)) if len(customs) == 1 else ""
+        name = self.ask("Section (blank = none)", initial)
         if name is None:
             return
         name = self.section_name(name)
-        if name == STARRED:
-            return self.option(r, "@star", "1")
-        self.option(r, "@section", "" if name in BUILT_IN else name)
-        self.option(r, "@star", "")
+        for r in rows:
+            if name == STARRED:
+                self.option(r, "@star", "1")
+            else:
+                self.option(r, "@section", "" if name in BUILT_IN else name)
+                self.option(r, "@star", "")
+
+    def close_sessions(self, rows):
+        rows = [rows] if isinstance(rows, dict) else rows
+        if len(rows) == 1 and not self.selected:
+            busy = "It's still working. " if rows[0]["status"] in WORKING else ""
+            prompt = busy + "Close? y/n"
+        else:
+            working = sum(1 for r in rows if r["status"] in WORKING)
+            if working:
+                prompt = "Close %d (%d working)? y/n" % (len(rows), working)
+            else:
+                prompt = "Close %d session%s? y/n" % (len(rows), "" if len(rows) == 1 else "s")
+        if not (self.ask(prompt) or "").lower().startswith("y"):
+            return
+        changed = False
+        failed = 0
+        for r in rows:
+            if tmux.sessions("kill-window", "-t", r["win"]).returncode:
+                failed += 1
+            else:
+                self.selected.discard(r["key"])
+                if self.remembered.pop(r["win"], None):
+                    changed = True
+        if changed:
+            restore.save(dict(self.remembered.values()))
+        if failed:
+            self.say("Couldn't close %d session%s" % (failed, "" if failed == 1 else "s"))
 
     def section_name(self, typed):
         """An existing section if the name matches one, ignoring case."""
@@ -721,6 +758,21 @@ class Deck:
             self.say("Marked unread")
         elif r and "header" in r and c in ("\n", "\r", curses.KEY_ENTER, " "):
             self.toggle(r["header"])
+        elif c == " " and r:
+            if not r["win"]:
+                self.say("Only sessions opened here")
+            elif r["key"] in self.selected:
+                self.selected.remove(r["key"])
+            else:
+                self.selected.add(r["key"])
+        elif c in ("x", "*", "m") and self.selected:
+            targets = [row for row in self.rows if row["key"] in self.selected]
+            if c == "*":
+                self.star(targets)
+            elif c == "m":
+                self.move_to_section(targets)
+            else:
+                self.close_sessions(targets)
         elif r and "header" in r and c == "e":
             self.rename_section(r["header"])
         elif r and "header" in r and isinstance(c, str) and c in "x*mdcb":
@@ -771,14 +823,11 @@ class Deck:
         elif c == "x" and r:
             if not r["win"]:
                 return self.say("Close it in its window")
-            busy = "It's still working. " if r["status"] in WORKING else ""
-            if (self.ask(busy + "Close? y/n") or "").lower().startswith("y"):
-                if not tmux.sessions("kill-window", "-t", r["win"]).returncode:
-                    remembered = self.remembered
-                    if remembered.pop(r["win"], None):
-                        restore.save(dict(remembered.values()))
+            self.close_sessions(r)
         elif c == "q":
             tmux.detach()
+        elif c == "\x1b" and self.selected:
+            self.selected.clear()
         elif c in ("\x1b", "\t", curses.KEY_RIGHT):
             self.to_main()
         elif c == curses.KEY_MOUSE:
@@ -930,7 +979,7 @@ class Deck:
             if self.focused and item["key"] == self.cursor:
                 attr = sa = curses.A_REVERSE
             num = str(val + 1) if val < 9 else " "
-            self.put(y, 0, " " + sym + " ", sa)
+            self.put(y, 0, ("✓" if item["key"] in self.selected else " ") + sym + " ", sa)
             name_x = 3
             name_room = w - 7
             if has_marks:
