@@ -44,8 +44,8 @@ HELP = [
         "⌥1-9 switch session", "⌥n new  ⌥/ find", "⌥s   toggle focus",
     ]),
     ("Sidebar", [
-        "↑/k ↓/j select  w next", "Enter open  1-9 switch", "Space select  s shell",
-        "b copy c mark r resume", "n new  d same  f pick", "N pick model P saved",
+        "↑/k ↓/j select  w next", "Enter open  1-9 switch", "Space select/toggle",
+        "b copy c mark r resume", "n new d same f pick", "N pick model P saved",
         "e name x close t note", "* star  u mark unread", "m section  i bring in",
         "J/K move down/up", "Esc clear / to session", ", settings   / search",
         "q quit  S save v split",
