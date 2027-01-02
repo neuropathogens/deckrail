@@ -238,9 +238,15 @@ def go(name):
     return 0
 
 
-def status(as_json=False):
-    """List running sessions without opening the sidebar or changing any files."""
-    attached, extra = claude.discover(claude.Processes())
+def status(as_json=False, count=False):
+    """List running sessions, or summarize their waiting and working counts."""
+    try:
+        attached, extra = claude.discover(claude.Processes())
+    except (OSError, subprocess.SubprocessError) as exc:
+        if not count:
+            raise
+        print("Could not read session status: %s" % exc, file=sys.stderr)
+        return 2
     items = [
         {"name": str(w["name"]), "status": str(w["session"].get("status") or "unknown")}
         for w in attached
@@ -250,6 +256,12 @@ def status(as_json=False):
         {"name": str(e["name"]), "status": str(e["session"].get("status") or "unknown")}
         for e in extra
     )
+    if count:
+        waiting = sum(item["status"] in claude.NEEDS_YOU for item in items)
+        working = sum(item["status"] in claude.WORKING for item in items)
+        if waiting or working:
+            print("%d waiting, %d working" % (waiting, working))
+        return 0 if waiting else 1
     print_any_name(sys.stdout)
     if as_json:
         print(json.dumps(items, ensure_ascii=False))
@@ -306,7 +318,9 @@ def main(argv=None):
     sub = p.add_subparsers(dest="command", metavar="command")
     sub.add_parser("doctor", help="check setup and report problems without changing anything")
     st = sub.add_parser("status", help="list running sessions without opening deckrail")
-    st.add_argument("--json", action="store_true", help="output as JSON")
+    modes = st.add_mutually_exclusive_group()
+    modes.add_argument("--json", action="store_true", help="output as JSON")
+    modes.add_argument("--count", action="store_true", help="summarize waiting and working sessions")
     g = sub.add_parser("go", help="switch to a session from another terminal")
     g.add_argument("name", metavar="NAME", help="its name, or a part that only one session has")
     sub.add_parser("reload", help="restart the layout; sessions keep running")
@@ -318,9 +332,9 @@ def main(argv=None):
     bad = tmux.problem()
     if bad:
         print(bad, file=sys.stderr)
-        return 1
+        return 2 if args.command == "status" and args.count else 1
     if args.command == "status":
-        return status(args.json)
+        return status(args.json, args.count)
     if args.command == "go":
         return go(args.name)
     if args.command == "reload":
