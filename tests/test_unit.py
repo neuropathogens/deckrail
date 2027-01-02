@@ -324,6 +324,7 @@ class WindowsScreen(unittest.TestCase):
     def test_mouse(self):
         self.assertEqual(self.click(1), (3, wincurses.BUTTON1_PRESSED))
         self.assertIsNone(self.click(1, flags=1))                # moving with the button held
+        self.assertEqual(self.click(0, y=5), (5, wincurses.BUTTON1_RELEASED))
         self.assertIsNone(self.click(0))
         self.assertEqual(self.click(1), (3, wincurses.BUTTON1_PRESSED))
         self.assertEqual(self.click(0x00780000, flags=4)[1], wincurses.BUTTON4_PRESSED)
@@ -1050,6 +1051,124 @@ class Rows(unittest.TestCase):
             self.deck.key(sidebar.curses.KEY_MOUSE)
 
         activate.assert_called_once_with(row)
+
+    def drag_deck(self, *windows):
+        """A deck over a fake tmux that keeps the window order and each session's section and star."""
+        self.windows = [w.split(sidebar.SEP) for w in windows]
+        fields = {"@star": 6, "@section": 7}
+
+        def find(win):
+            return next(i for i, w in enumerate(self.windows) if w[0] == win)
+
+        def fake(*args):
+            if args[0] == "set":
+                value = "" if args[1].endswith("u") else args[5]
+                self.windows[find(args[3])][fields[args[4]]] = value
+            elif args[0] == "swap-window":
+                i, j = find(args[3]), find(args[5])
+                self.windows[i], self.windows[j] = self.windows[j], self.windows[i]
+            return mock.Mock(stdout="\n".join(sidebar.SEP.join(w) for w in self.windows))
+
+        patches = [mock.patch.object(tmux, "sessions", side_effect=fake),
+                   mock.patch.object(claude, "live_sessions", return_value={}),
+                   mock.patch.object(self.deck, "activate")]
+        _, _, self.activate = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (40, 30)
+        self.deck.refresh()
+
+    def mouse(self, button, name):
+        """Press or release on a session's or section's row; None is the blank line under the title."""
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        y = next((y for y, item in self.deck.hit.items()
+                  if item != "new" and name in (item.get("name"), item.get("header"))), 1) if name else 1
+        with mock.patch.object(sidebar.curses, "getmouse", return_value=(0, 0, y, 0, button)):
+            self.deck.key(sidebar.curses.KEY_MOUSE)
+
+    def drag(self, start, end):
+        self.mouse(sidebar.curses.BUTTON1_PRESSED, start)
+        self.mouse(sidebar.curses.BUTTON1_RELEASED, end)
+        self.deck.refresh()
+        return self.visible()
+
+    def test_click_opens_a_session_when_the_button_comes_up(self):
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, label="b"))
+        self.mouse(sidebar.curses.BUTTON1_PRESSED, "b")
+        self.activate.assert_not_called()
+        self.assertEqual(self.deck.cursor, "@2")
+        self.mouse(sidebar.curses.BUTTON1_RELEASED, "b")
+        self.assertEqual([c.args[0]["key"] for c in self.activate.call_args_list], ["@2"])
+        self.assertEqual(self.visible(), ["Sessions", "a", "b"])
+
+    def test_click_still_opens_when_the_list_moves_under_the_pointer(self):
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, label="b"))
+        self.mouse(sidebar.curses.BUTTON1_PRESSED, "b")
+        self.windows.insert(0, window("@3", 3, label="c").split(sidebar.SEP))
+        self.deck.refresh()
+        with mock.patch.object(sidebar.curses, "getmouse",
+                               return_value=(0, 0, self.deck.press[1], 0, sidebar.curses.BUTTON1_RELEASED)), \
+             mock.patch.object(self.deck, "drop") as drop:
+            with mock.patch.object(self.deck, "c", return_value=0):
+                self.deck.draw()
+            self.deck.key(sidebar.curses.KEY_MOUSE)
+        drop.assert_not_called()
+        self.assertEqual(self.activate.call_args.args[0]["key"], "@2")
+
+    def test_dragging_reorders_within_a_section(self):
+        self.drag_deck(*(window("@%d" % n, n, label=c) for n, c in enumerate("abcd", 1)))
+        self.assertEqual(self.drag("a", "c"), ["Sessions", "b", "c", "a", "d"])
+        self.assertEqual(self.drag("d", "b"), ["Sessions", "d", "b", "c", "a"])
+        self.assertEqual(self.deck.cursor, "@4")
+        self.activate.assert_not_called()
+
+    def test_dropping_on_a_section_header_moves_the_session(self):
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, section="Work", label="b"),
+                       window("@3", 3, star="1", label="c"))
+        self.assertEqual(self.drag("a", "Work"), ["Starred", "c", "Work", "a", "b"])
+        self.assertEqual(self.drag("b", "Starred"), ["Starred", "b", "c", "Work", "a"])
+        self.assertEqual(self.drag("c", "Work"), ["Starred", "b", "Work", "a", "c"])
+        self.activate.assert_not_called()
+
+    def test_dropping_on_a_session_in_another_section_takes_its_place(self):
+        self.drag_deck(window("@1", 1, section="Work", label="a"), window("@2", 2, section="Work", label="b"),
+                       window("@3", 3, label="c"), window("@4", 4, section="Work", label="d"))
+        self.assertEqual(self.drag("c", "b"), ["Work", "a", "c", "b", "d"])
+        self.assertEqual(self.drag("a", "d"), ["Work", "c", "b", "d", "a"])  # same section: after it
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, section="Work", label="b"),
+                       window("@3", 3, section="Work", label="c"))
+        self.assertEqual(self.drag("a", "c"), ["Work", "b", "a", "c"])
+
+    def test_dragging_a_selected_session_to_a_section_takes_them_all(self):
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, label="b"),
+                       window("@3", 3, section="Work", label="c"))
+        self.deck.selected = {"@1", "@2"}
+        self.assertEqual(self.drag("b", "Work"), ["Work", "a", "b", "c"])
+
+    def test_drags_that_lead_nowhere_change_nothing(self):
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, kind="shell", label="sh"),
+                       window("@3", 3, section="Work", label="b"))
+        before = self.visible()
+        for end in (None, "Sessions"):
+            self.assertEqual(self.drag("a", end), before)
+        self.assertEqual(self.drag("sh", "a"), before)
+        self.assertEqual(self.deck.msg, "Can't move it there")
+        self.assertEqual(self.drag("a", "Shells"), before)
+        self.activate.assert_not_called()
+
+    def test_a_key_or_a_release_without_a_press_cancels_the_drag(self):
+        self.drag_deck(window("@1", 1, label="a"), window("@2", 2, label="b"))
+        self.mouse(sidebar.curses.BUTTON1_PRESSED, "a")
+        self.deck.key("j")
+        self.mouse(sidebar.curses.BUTTON1_RELEASED, "b")
+        self.mouse(sidebar.curses.BUTTON1_RELEASED, "a")
+        self.mouse(sidebar.curses.BUTTON1_PRESSED, "a")  # let go outside, then a drag from the session pane
+        self.ui.return_value = mock.Mock(stdout="0\n")
+        self.mouse(sidebar.curses.BUTTON1_RELEASED, "b")
+        self.assertEqual(self.visible(), ["Sessions", "a", "b"])
+        self.activate.assert_not_called()
 
     def test_mark_unread_stays_until_session_is_opened(self):
         windows = [window("@1", 1, active="1"), window("@2", 2)]

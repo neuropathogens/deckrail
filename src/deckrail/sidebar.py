@@ -220,6 +220,7 @@ class Deck:
         self.nav = []           # what the cursor moves over: section headers and visible rows
         self.hit = {}           # screen y -> item
         self.cursor = None      # key of the highlighted item
+        self.press = None       # (key, screen y) of the session the mouse button is held on
         self.focused = False
         self.unread = set()
         self.manual_unread = set()
@@ -453,7 +454,10 @@ class Deck:
         name = self.ask("Section (blank = none)", initial)
         if name is None:
             return
-        name = self.section_name(name)
+        self.assign(rows, self.section_name(name))
+
+    def assign(self, rows, name):
+        """Move sessions to a section. A built-in name or a blank one removes them from theirs."""
         for r in rows:
             if name == STARRED:
                 self.option(r, "@star", "1")
@@ -531,6 +535,51 @@ class Deck:
             tmux.sessions("swap-window", "-d", "-s", item["win"], "-t", group[i + step]["win"])
             if self.active:
                 tmux.sessions("select-window", "-t", self.active)
+
+    def release(self, y):
+        """The button came up: open the pressed session, or drop it if the pointer is on another row."""
+        pressed, self.press = self.press, None
+        # A release outside the sidebar never arrives. If the session pane has the focus,
+        # this one ends a drag that began there, not the press we remember.
+        if not pressed or tmux.ui("display", "-p", "-t", "deck:0.0", "#{pane_active}").stdout.strip() == "0":
+            return
+        key, start = pressed
+        r = next((r for r in self.rows if r["key"] == key), None)
+        target = self.hit.get(y)
+        if not r:
+            return
+        # The list can move under a still pointer, so the same screen row is always a click.
+        if y == start or (isinstance(target, dict) and target.get("key") == key):
+            self.activate(r)
+        elif isinstance(target, dict):
+            self.drop(r, target)
+
+    def drop(self, r, target):
+        """Move a dragged session to the section, or to the place of the session, it was dropped on."""
+        section = target.get("header") or target["section"]
+        crossed = section != r["section"]
+        if crossed:
+            if section in BUILT_IN and section != ("Shells" if r["kind"] == "shell" else "Sessions"):
+                return self.say("Can't move it there")
+            chosen = r["key"] in self.selected  # like m, dragging a selected session takes them all
+            self.assign([x for x in self.rows if x["key"] in self.selected] if chosen else [r], section)
+        self.cursor = r["key"]
+        self.reveal = True
+        if "header" in target:
+            return
+        if crossed:
+            self.refresh()
+        group = [x["key"] for x in self.rows if x["section"] == section]
+        if r["key"] not in group or target["key"] not in group:
+            return
+        i, j = group.index(r["key"]), group.index(target["key"])
+        if crossed and i < j:
+            j -= 1  # coming from another section, it goes just above the target
+        step = 1 if j > i else -1
+        for n in range(i + step, j + step, step):
+            tmux.sessions("swap-window", "-d", "-s", r["win"], "-t", group[n])
+        if i != j and self.active:
+            tmux.sessions("select-window", "-t", self.active)
 
     # ---- settings screen --------------------------------------------------
     def change(self, name, step):
@@ -777,6 +826,8 @@ class Deck:
     def key(self, c):
         # tmux forwards global shortcuts with an Escape prefix so prompts can tell them apart.
         target = shortcut_key(c)
+        if c not in (curses.KEY_MOUSE, curses.KEY_RESIZE):
+            self.press = None
         if self.help_top is not None:
             if c == "\x1b":
                 self.help_top = None
@@ -947,7 +998,10 @@ class Deck:
                 _, _, y, _, b = curses.getmouse()
             except curses.error:
                 return
-            if b & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+            if b & curses.BUTTON1_RELEASED:
+                self.release(y)
+            elif b & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+                self.press = None
                 item = self.hit.get(y)
                 if item == "new":
                     self.new()
@@ -959,6 +1013,9 @@ class Deck:
                     self.change_option(1)
                 elif item and "header" in item:
                     self.toggle(item["header"])
+                elif item and item["win"] and b & curses.BUTTON1_PRESSED:
+                    self.press = item["key"], y  # it opens on release, unless it is dragged away
+                    self.cursor = item["key"]
                 elif item:
                     self.activate(item)
             elif b & curses.BUTTON4_PRESSED:
