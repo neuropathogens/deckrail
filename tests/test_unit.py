@@ -1108,6 +1108,8 @@ class Rows(unittest.TestCase):
             return next(i for i, w in enumerate(self.windows) if w[0] == win)
 
         def fake(*args):
+            if args[0] == "show":  # no stored marks
+                return mock.Mock(stdout="")
             if args[0] == "set":
                 value = "" if args[1].endswith("u") else args[5]
                 self.windows[find(args[3])][fields[args[4]]] = value
