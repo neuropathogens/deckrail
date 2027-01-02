@@ -44,6 +44,32 @@ def apple_terminal(tty):
     return sys.platform == "darwin" and run("osascript", "-e", APPLE_TERMINAL, tty).stdout.strip() == "ok"
 
 
+
+ITERM2 = """on run argv
+if application "iTerm2" is not running then return "no"
+tell application "iTerm2"
+repeat with w in (get windows)
+repeat with t in tabs of w
+repeat with s in sessions of t
+if tty of s is (item 1 of argv) then
+select s
+select t
+select w
+activate
+return "ok"
+end if
+end repeat
+end repeat
+end repeat
+end tell
+return "no"
+end run"""
+
+
+def iterm2(tty):
+    return sys.platform == "darwin" and run("osascript", "-e", ITERM2, tty).stdout.strip() == "ok"
+
+
 def _bus(*args):
     return run("busctl", "--user", "--auto-start=no", "--timeout=1s", *args)
 
@@ -152,7 +178,7 @@ def kitty(tty):
     return FocusResult.NOT_FOUND
 
 
-TERMINALS = [apple_terminal, konsole, kitty]
+TERMINALS = [apple_terminal, iterm2, konsole, kitty]
 
 
 def focus_terminal(tty):

@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-from deckrail import claude, cli, sidebar, terminals, tmux, wincurses, windows
+from deckrail import claude, cli, restore, sidebar, terminals, tmux, wincurses, windows
 from deckrail.settings import PERMISSIONS, Settings
 
 
@@ -148,6 +148,33 @@ class NewSessionOptions(unittest.TestCase):
         with mock.patch.object(sidebar.curses, "getmouse", return_value=click, create=True):
             self.assertIsNone(self.press(sidebar.curses.KEY_MOUSE))
         self.assertEqual(self.press("\n"), self.started("--permission-mode", "acceptEdits"))
+
+class ITerm2Focus(unittest.TestCase):
+    def test_matching_session_is_focused(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run", return_value=mock.Mock(stdout="ok\n")) as call:
+            self.assertTrue(terminals.iterm2("/dev/ttys003"))
+        call.assert_called_once_with(
+            "osascript", "-e", terminals.ITERM2, "/dev/ttys003"
+        )
+        self.assertIn('if application "iTerm2" is not running', terminals.ITERM2)
+        self.assertIn('if tty of s is (item 1 of argv)', terminals.ITERM2)
+        self.assertIn('select t', terminals.ITERM2)
+        self.assertIn('select s', terminals.ITERM2)
+
+    def test_no_matching_session_or_app_not_running(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run", return_value=mock.Mock(stdout="no\n")):
+            self.assertFalse(terminals.iterm2("/dev/ttys003"))
+
+    def test_other_platform_never_calls_osascript(self):
+        with mock.patch.object(terminals.sys, "platform", "linux"), \
+             mock.patch.object(terminals, "run") as call:
+            self.assertFalse(terminals.iterm2("/dev/ttys003"))
+            call.assert_not_called()
+
+    def test_registered_in_terminal_adapters(self):
+        self.assertIn(terminals.iterm2, terminals.TERMINALS)
 
 
 class FolderCompletion(unittest.TestCase):
@@ -481,6 +508,12 @@ class Rows(unittest.TestCase):
         self.addCleanup(d.cleanup)
         self.path = d.name + "/config.json"
         self.deck = sidebar.Deck(None, Settings(self.path))
+        ui = mock.patch.object(tmux, "ui")  # so that no test changes the title of a deckrail that is open
+        self.ui = ui.start()
+        self.addCleanup(ui.stop)
+
+    def titles(self):
+        return [c.args[-1] for c in self.ui.call_args_list if "set-titles-string" in c.args]
 
     def refresh(self, windows, sessions):
         found = {s["pid"]: dict({"tty": "ttys001", "kind": "interactive", "entrypoint": "cli"}, **s) for s in sessions}
@@ -526,6 +559,70 @@ class Rows(unittest.TestCase):
             self.assertEqual(activate.call_args.args[0]["key"], "@2")
         self.assertFalse(self.deck.searching)
         self.assertEqual(self.deck.search, "")
+
+    def test_search_finds_folder_and_shows_shortened_match(self):
+        home = os.path.abspath(os.path.join("synthetic", "home-owner-marker"))
+        folder = os.path.join(home, "projects", "Portal")
+        self.refresh([window("@1", 1, label="First"), window("@2", 2, label="No folder")],
+                     [{"pid": 1, "cwd": folder}, {"pid": 2}])
+        with mock.patch.object(sidebar.os.path, "expanduser", return_value=home):
+            self.deck.key("/")
+            for c in "pOrTaL":
+                self.deck.key(c)
+            self.assertEqual([r["key"] for r in self.deck.nav if "name" in r], ["@1"])
+            self.assertIn("folder: " + os.path.join("~", "projects", "Portal"),
+                          self.session_lines(width=80)["@1"][0])
+            self.assertIn("Portal", self.session_lines(width=22)["@1"][0])
+
+    def test_search_hides_the_home_name_but_matches_tilde(self):
+        home = os.path.abspath(os.path.join("synthetic", "home-owner-marker"))
+        folder = os.path.join(home, "docs")
+        external = home + "-other"
+        self.refresh([window("@1", 1, label="Home project"), window("@2", 2, label="Other project")],
+                     [{"pid": 1, "cwd": folder}, {"pid": 2, "cwd": external}])
+        with mock.patch.object(sidebar.os.path, "expanduser", return_value=home):
+            self.deck.key("/")
+            for c in "home-owner-marker":
+                self.deck.key(c)
+            self.assertEqual([r["key"] for r in self.deck.nav if "name" in r], ["@2"])
+            self.deck.key("\x1b")
+            self.deck.key("/")
+            self.deck.key("~")
+            self.assertEqual([r["key"] for r in self.deck.nav if "name" in r], ["@1"])
+
+    def test_search_branch_only_when_enabled_and_labels_match(self):
+        self.deck.settings["branch"] = True
+        with mock.patch.object(self.deck, "git_branch", return_value="feature/repair"):
+            self.refresh([window("@1", 1, label="Project")], [{"pid": 1, "cwd": os.path.abspath("project")}])
+        self.deck.key("/")
+        for c in "repair":
+            self.deck.key(c)
+        self.assertEqual([r["key"] for r in self.deck.nav if "name" in r], ["@1"])
+        self.assertIn("branch: feature/repair", self.session_lines(width=80)["@1"][0])
+        self.deck.settings["branch"] = False
+        self.deck.arrange()
+        self.assertFalse(self.deck.nav)
+
+    def test_search_prefers_name_match_over_folder_across_sections(self):
+        self.refresh([window("@1", 1, active="1", star="1", label="Current"),
+                      window("@2", 2, label="Portal"),
+                      window("@3", 3, label="Another")],
+                     [{"pid": 1, "cwd": os.path.abspath("portal")},
+                      {"pid": 3, "cwd": os.path.abspath("portal")}])
+        self.deck.key("/")
+        for c in "portal":
+            self.deck.key(c)
+        self.assertEqual(self.deck.current()["key"], "@2")
+        # A periodic refresh should not steal an explicit keyboard selection.
+        self.deck.key(sidebar.curses.KEY_DOWN)
+        self.assertEqual(self.deck.current()["key"], "@3")
+        self.deck.arrange()
+        self.assertEqual(self.deck.current()["key"], "@3")
+        self.deck.key("\x7f")
+        self.assertEqual(self.deck.current()["key"], "@2")
+        with mock.patch.object(self.deck, "activate") as activate:
+            self.deck.key("\n")
+            self.assertEqual(activate.call_args.args[0]["key"], "@2")
 
     def test_search_question_mark_does_not_open_help(self):
         self.deck.key("/")
@@ -704,6 +801,22 @@ class Rows(unittest.TestCase):
         for status, unread in (("idle", set()), ("busy", set()), ("idle", {"@2"}), ("busy", set())):
             self.refresh(windows, [{"pid": 1, "status": status}, {"pid": 2, "status": status}])
             self.assertEqual(self.deck.unread, unread)
+
+    def test_title_counts_waiting_sessions_and_changes_only_with_the_count(self):
+        windows = [window("@1", 1, active="1"), window("@2", 2)]
+        for first, second in (("idle", "busy"), ("idle", "idle"), ("waiting", "idle"), ("idle", "blocked"),
+                              ("waiting", "blocked"), ("waiting", "blocked"), ("busy", "idle")):
+            self.refresh(windows, [{"pid": 1, "status": first}, {"pid": 2, "status": second}])
+        self.assertEqual(self.titles(), ["deckrail", "(1) deckrail", "(2) deckrail", "deckrail"])
+
+    def test_title_counts_sessions_in_other_windows(self):
+        self.refresh([window("@1", 1)], [{"pid": 1, "status": "idle"}, {"pid": 9, "status": "waiting"}])
+        self.assertEqual(self.titles(), ["(1) deckrail"])
+
+    def test_title_drops_a_waiting_session_that_closed(self):
+        self.refresh([window("@1", 1), window("@2", 2)], [{"pid": 2, "status": "waiting"}])
+        self.refresh([window("@1", 1)], [])
+        self.assertEqual(self.titles(), ["(1) deckrail", "deckrail"])
 
     def test_notifications_are_opt_in_and_only_for_unseen_changes(self):
         windows = [window("@1", 1, active="1", label="Visible"), window("@2", 2, label="Build")]
@@ -1496,7 +1609,7 @@ class OptionKeys(unittest.TestCase):
             self.assertIsNone(self.deck.ask("Prompt", "keep"))
 
     def test_rename_section_and_folder_prompts_ignore_option_shortcuts(self):
-        with mock.patch.object(claude, "live_sessions", return_value={}), \
+        with mock.patch.object(claude, "live_sessions", return_value={}), mock.patch.object(tmux, "ui"), \
              mock.patch.object(tmux, "sessions", return_value=mock.Mock(
                  stdout=window("@1", 1, active="1", section="Work", label="x"))):
             self.deck.refresh()
@@ -1606,7 +1719,7 @@ class Status(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             deck = sidebar.Deck(None, Settings(d + "/config.json"))
             found = {s["pid"]: dict({"tty": "ttys001", "kind": "interactive", "entrypoint": "cli"}, **s) for s in sessions}
-            with mock.patch.object(claude, "live_sessions", return_value=found), \
+            with mock.patch.object(claude, "live_sessions", return_value=found), mock.patch.object(tmux, "ui"), \
                  mock.patch.object(tmux, "sessions", return_value=mock.Mock(stdout="\n".join(windows))):
                 deck.refresh()
             by_key = {r["key"]: r for r in deck.rows}
@@ -1827,6 +1940,73 @@ class Focus(unittest.TestCase):
         with mock.patch.object(terminals, "TERMINALS", [lambda tty: True]), \
              mock.patch.object(terminals, "external_sockets", side_effect=AssertionError):
             self.assertIs(terminals.focus("/dev/direct"), terminals.FocusResult.WINDOW_FOCUSED)
+
+
+class RestoreTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.cwd = directory.name
+        self.item = {"cwd": self.cwd, "name": "Example"}
+        patch = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.cwd})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_private_atomic_snapshot(self):
+        self.assertTrue(restore.save({"abc": self.item}))
+        if os.name != "nt":
+            self.assertEqual(os.stat(restore.path()).st_mode & 0o777, 0o600)
+        with mock.patch("os.replace", side_effect=OSError):
+            self.assertFalse(restore.save({}))
+        self.assertEqual(restore.load(), {"abc": self.item})
+        with open(restore.path(), "w") as f:
+            f.write("{")
+        self.assertEqual(restore.load(), {})
+
+    @mock.patch("deckrail.restore.claude.live_sessions", return_value={})
+    @mock.patch("deckrail.restore.tmux")
+    def test_only_resume_selected_when_server_is_gone(self, server, live):
+        restore.save({"abc": self.item, "def": self.item, "gone": dict(self.item, cwd=self.cwd + "/missing")})
+        server.sessions.return_value.returncode = 0
+        with mock.patch("builtins.input", side_effect=["", "y"]) as ask:
+            restore.offer()
+            ask.assert_not_called()
+            server.sessions.side_effect = [mock.Mock(returncode=1), mock.Mock(returncode=0), mock.Mock(returncode=0)]
+            with mock.patch.object(claude, "command", return_value=["fake"]) as command:
+                restore.offer()
+                self.assertEqual(ask.call_count, 2)
+                command.assert_called_once_with(mock.ANY, "--resume", "def")
+
+    @mock.patch("deckrail.restore.tmux")
+    @mock.patch("deckrail.restore.claude.live_sessions")
+    def test_skip_live_and_accept_remaining(self, live, server):
+        restore.save({key: self.item for key in ["open", "one", "two"]})
+        live.return_value = {1: {"sessionId": "open"}}
+        server.sessions.side_effect = [mock.Mock(returncode=i) for i in (1, 0, 0, 0)]
+        with mock.patch("builtins.input", return_value="a") as ask, mock.patch.object(
+                claude, "command", return_value=["fake"]) as command:
+            restore.offer()
+            ask.assert_called_once()
+            self.assertIn("Example", ask.call_args.args[0])
+            self.assertEqual([call.args[-1] for call in command.call_args_list], ["one", "two"])
+
+    @mock.patch("deckrail.cli.tmux")
+    def test_stop_clears_snapshot(self, server):
+        restore.save({"abc": self.item})
+        self.assertEqual(cli.stop(True), 0)
+        self.assertEqual(restore.load(), {})
+
+    def test_close_removes_last_session(self):
+        deck = sidebar.Deck(mock.Mock())
+        deck.remembered = {"@1": ("abc", self.item)}
+        restore.save({"abc": self.item})
+        row = dict(win="@1", status="idle", key="@1")
+        deck.current = mock.Mock(return_value=row)
+        with mock.patch.object(deck, "ask", return_value="y"), mock.patch.object(tmux, "sessions") as run:
+            run.return_value.returncode = 0
+            deck.key("x")
+        self.assertEqual(restore.load(), {})
+
 
 
 if __name__ == "__main__":

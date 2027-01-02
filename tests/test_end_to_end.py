@@ -1,4 +1,5 @@
 """Drives the real program in a pseudo-terminal, with a stand-in for Claude Code."""
+import glob
 import json
 import os
 import shutil
@@ -26,7 +27,7 @@ class Driver:
         self.home = os.path.realpath(tempfile.mkdtemp(prefix="dr"))
         self.project = os.path.join(self.home, "api")
         os.mkdir(self.project)
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "CLAUDE", "DECK"))}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "CLAUDE", "DECK", "XDG_"))}
         self.env.update(HOME=self.home, TMUX_TMPDIR=self.home, DECKRAIL_SOCKET=SOCKET, TERM="xterm-256color",
                         DECKRAIL_CLAUDE=os.path.join(TESTS, "fake-claude"), SHELL="/bin/sh", LANG="en_US.UTF-8",
                         CLAUDE_CODE_MESSAGING_TOKEN="secret")
@@ -44,8 +45,9 @@ class Driver:
     def drain(self, fd):
         try:
             while True:
-                self.output = os.read(fd, 65536)
-                if b"\x1b[c" in self.output:
+                chunk = os.read(fd, 65536)
+                self.output = self.output[-8192:] + chunk
+                if b"\x1b[c" in chunk:
                     os.write(fd, b"\x1b[?1;2c")  # answer tmux's "what terminal are you?"
         except OSError:
             pass
@@ -97,7 +99,7 @@ class WindowsDriver(Driver):
         for name in ("fake_claude.cmd", "fake_claude.py"):
             shutil.copy(os.path.join(TESTS, name), self.home)
         self.code = os.path.join(self.home, "exit code")
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "PSMUX", "CLAUDE", "DECK"))}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "PSMUX", "CLAUDE", "DECK", "XDG_"))}
         self.env.update(USERPROFILE=self.home, DECKRAIL_SOCKET=SOCKET, PYTHONUTF8="1",
                         DECKRAIL_CLAUDE=os.path.join(self.home, "fake_claude.cmd"),
                         CLAUDE_CODE_MESSAGING_TOKEN="secret")
@@ -154,6 +156,41 @@ class EndToEnd(unittest.TestCase):
         self.d = WindowsDriver() if WINDOWS else Driver()
         self.addCleanup(self.d.close)
 
+    @unittest.skipIf(WINDOWS, "requires a pseudo-terminal")
+    def test_confirm_restore_after_restart(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "first session")
+        session = glob.glob(os.path.join(d.home, ".claude", "sessions", "*.json"))[0]
+        with open(session) as f:
+            info = json.load(f)
+        info.update(cwd=d.project, sessionId="old-id")
+        with open(session, "w") as f:
+            json.dump(info, f)
+        saved = os.path.join(d.home, ".config", "deckrail", "sessions.json")
+
+        def snapshot_updated():
+            # The first refresh may have saved the original fake session ID.
+            try:
+                with open(saved) as f:
+                    return json.load(f) == {"old-id": {"cwd": d.project, "name": "api"}}
+            except FileNotFoundError:
+                return False
+
+        d.wait(snapshot_updated, "saved session with updated ID")
+        pid = int(d.tmux("ui", "display", "-p", "-t", "deck:0.1", "#{pane_pid}"))
+        d.tmux("ui", "kill-server")
+        d.proc.wait(10)
+        d.wait(lambda: subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode != 0,
+               "old main pane to exit")
+        d.tmux("s", "kill-server")
+        d.wait(lambda: not d.tmux("ui", "list-sessions") and not d.tmux("s", "list-sessions"),
+               "both servers to stop")
+        d.open()
+        d.wait(lambda: b"Resume 'api' (old-id)" in d.output, "restore question")
+        self.assertFalse(d.tmux("s", "list-windows"))
+        d.type("y\n")
+        d.wait(lambda: "--resume old-id" in d.tmux("s", "capture-pane", "-p"), "resume argument")
+
     def test_a_working_day(self):
         d = self.d
         d.wait(lambda: "○ api" in d.sidebar(), "the first session")
@@ -171,8 +208,14 @@ class EndToEnd(unittest.TestCase):
         time.sleep(1.5)  # let the sidebar poll while it is busy
         d.tmux("s", "send-keys", "-t", first, "idle", "Enter")
         d.wait(lambda: "●" in d.sidebar(), "the unread dot")
+
+        def title():
+            return d.tmux("ui", "show", "-v", "-t", "deck", "set-titles-string").strip()
+
+        self.assertEqual(title(), "deckrail")
         d.tmux("s", "send-keys", "-t", first, "waiting", "Enter")
         d.wait(lambda: " ! api" in d.sidebar(), "the needs-you mark")
+        d.wait(lambda: title() == "(1) deckrail", "the count in the terminal title")
 
         d.type("\x1bs")
         d.wait(lambda: d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_active}").strip() == "1", "focus")

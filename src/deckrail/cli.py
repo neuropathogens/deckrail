@@ -9,7 +9,7 @@ import sys
 import time
 import traceback
 
-from deckrail import __version__, claude, settings, tmux
+from deckrail import __version__, claude, restore, settings, tmux
 from deckrail.settings import Settings
 
 
@@ -36,6 +36,7 @@ def start():
         os.environ.pop(name, None)
     cwd = os.getcwd()
     if tmux.ui("has-session", "-t", "deck").returncode:
+        restore.offer()
         size = shutil.get_terminal_size((160, 45))
         for args in (["new-session", "-d", "-s", "deck", "-c", cwd, "-x", str(size.columns),
                       "-y", str(size.lines), *pane("_sidebar")],
@@ -189,6 +190,7 @@ def stop(yes):
             return 1
     tmux.ui("kill-server")
     tmux.sessions("kill-server")
+    restore.save({})
     return 0
 
 
