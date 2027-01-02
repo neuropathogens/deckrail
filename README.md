@@ -91,6 +91,7 @@ In the sidebar:
 | `Enter` or `Space` on a section | collapse or expand it |
 | `,` | settings (including Git branch display) |
 | `/` | filter by name, folder (`~` for home) or visible Git branch; Enter prefers a name match, ↑/↓ choose, Esc clears |
+| \`⌥\`\` | jump back to the previous session, from anywhere (press again to toggle back) |
 | `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |
 | `q` | quit; sessions keep running |
 
