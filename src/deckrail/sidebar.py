@@ -125,6 +125,9 @@ def width(s):
 
 def utf8_terminal():
     """Whether the terminal is set to UTF-8, from its locale or preferred encoding."""
+    if tmux.WINDOWS:
+        # Windows terminals show these marks, and LC_ALL/LC_CTYPE/LANG usually aren't set there.
+        return True
     for key in ("LC_ALL", "LC_CTYPE", "LANG"):
         value = os.environ.get(key, "")
         if not value:

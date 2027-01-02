@@ -2303,21 +2303,38 @@ class PlainSymbols(unittest.TestCase):
             ({"LC_CTYPE": "de_DE.ISO-8859-1", "LANG": "en_US.UTF-8"}, False),
             ({"LC_CTYPE": "en_US.UTF-8", "LANG": "C"}, True),
         ]
-        for extra, expected in cases:
-            with self.subTest(env=extra), \
-                    mock.patch.dict(os.environ, dict(clean, **extra), clear=True):
-                self.assertEqual(sidebar.utf8_terminal(), expected)
-        for encoding, expected in (("cp1252", False), ("UTF-8", True), ("utf-8", True)):
+        with mock.patch.object(tmux, "WINDOWS", False):
+            for extra, expected in cases:
+                with self.subTest(env=extra), \
+                        mock.patch.dict(os.environ, dict(clean, **extra), clear=True):
+                    self.assertEqual(sidebar.utf8_terminal(), expected)
+            for encoding, expected in (("cp1252", False), ("UTF-8", True), ("utf-8", True)):
+                with mock.patch.dict(os.environ, clean, clear=True), \
+                        mock.patch.object(sidebar.locale, "getpreferredencoding", return_value=encoding), \
+                        mock.patch.object(sys, "flags", mock.Mock(utf8_mode=0)):
+                    self.assertEqual(sidebar.utf8_terminal(), expected)
             with mock.patch.dict(os.environ, clean, clear=True), \
-                    mock.patch.object(sidebar.locale, "getpreferredencoding", return_value=encoding), \
-                    mock.patch.object(sys, "flags", mock.Mock(utf8_mode=0)):
-                self.assertEqual(sidebar.utf8_terminal(), expected)
-        with mock.patch.dict(os.environ, clean, clear=True), \
-                mock.patch.object(sys, "flags", mock.Mock(utf8_mode=1)):
+                    mock.patch.object(sys, "flags", mock.Mock(utf8_mode=1)):
+                self.assertTrue(sidebar.utf8_terminal())
+
+    def test_windows_uses_plain_only_when_chosen(self):
+        clean = {k: v for k, v in os.environ.items() if k not in ("LC_ALL", "LC_CTYPE", "LANG")}
+        with mock.patch.object(tmux, "WINDOWS", True), \
+                mock.patch.dict(os.environ, clean, clear=True), \
+                mock.patch.object(sidebar.locale, "getpreferredencoding", return_value="cp1252"), \
+                mock.patch.object(sys, "flags", mock.Mock(utf8_mode=0)):
             self.assertTrue(sidebar.utf8_terminal())
+            settings = Settings(os.path.join(self.root, "windows.json"))
+            deck = sidebar.Deck(None, settings)
+            self.assertFalse(deck.plain_symbols())
+            self.assertEqual(deck.value("symbols"), "Unicode")
+            deck.settings["symbols"] = "plain"
+            self.assertTrue(deck.plain_symbols())
+            self.assertEqual(deck.value("symbols"), "Plain")
 
     def test_non_utf8_terminal_uses_plain_unless_user_chose(self):
-        with mock.patch.dict(os.environ, {"LC_ALL": "C"}, clear=False):
+        with mock.patch.object(tmux, "WINDOWS", False), \
+                mock.patch.dict(os.environ, {"LC_ALL": "C"}, clear=False):
             settings = Settings(os.path.join(self.root, "auto.json"))
             deck = sidebar.Deck(None, settings)
             self.assertTrue(deck.plain_symbols())
