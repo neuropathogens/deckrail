@@ -54,7 +54,7 @@ deckrail
 
 Use `Alt` wherever this page says `⌥`. Differences from macOS and Linux:
 
-- Sessions running in other terminal windows aren't listed.
+- deckrail can't switch to a session in another terminal window, or end it. To bring one in with `i`, you close it yourself.
 - A session that exits with an error closes instead of showing `×`.
 
 The Windows version is new. It is tested automatically with a stand-in for Claude Code, so please [report](https://github.com/neuropathogens/deckrail/issues) anything that goes wrong in real use.
@@ -77,10 +77,13 @@ In the sidebar:
 | `↑` `↓` `Enter` | choose and open |
 | `n` / `f` | new session here / in another folder (pick a recent folder with `↑` `↓`, or type a path with `Tab`) |
 | `N` | new session with a model and permissions you choose, just for that one |
+| `P` | open saved starting points |
 | `d` | new session in the selected session's folder |
 | `b` | branch: open a copy of the selected conversation, leaving the original running |
+| `v` | open the selected session side by side, switch the second view, or press again on it to close (sessions keep running) |
 | `S` | save the selected conversation as a Markdown file |
 | `r` | resume an earlier session |
+| `i` | bring in a session from **Other windows** |
 | `s` | open a shell |
 | `e` / `x` | rename / close |
 | `w` | open the next session waiting for you, or else unread |
@@ -97,9 +100,26 @@ In the sidebar:
 | `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |
 | `q` | quit; sessions keep running |
 
-After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json. Running sessions are skipped. Running `deckrail stop` clears the list. Recent folders for `f` are saved privately in folders.json beside config.json.
+After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json, with each session's note, star, section and mark. A resumed session gets these back, and the name you gave it with `e`. Running sessions are skipped. Running `deckrail stop` clears the list. Recent folders for `f` are saved privately in folders.json beside config.json.
 
 You can also click a row, section or setting. Drag a session onto another one to put it there, or onto a section's name to move it into that section; dragging a selected session to another section takes every selected one. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
+
+### Saved starting points
+
+Press `P` in the sidebar to open saved starting points. Each starting point
+stores a name, folder, model and permission mode in `config.json`.
+
+- Select **+ New starting point** to save a new one.
+- Type to filter starting points by name.
+- Use the arrow keys to select an entry and Enter to start it.
+- Press Tab to rename the selected entry.
+- Press Ctrl+D to delete it, with confirmation.
+- Press Esc to return to the sidebar.
+
+Folders are stored as absolute paths so starting points work regardless of
+where deckrail was launched. If a folder no longer exists, deckrail reports
+the error without starting a session. Starting points using **Never ask**
+permissions are clearly marked.
 
 ## Make it yours
 
@@ -135,24 +155,44 @@ Settings are saved in `~/.config/deckrail/config.json`. You can add your own the
 }
 ```
 
+The Option keys that work from anywhere can be changed too, for example when your keyboard layout or window manager needs one of them. Run `deckrail reload` afterwards:
+
+```json
+{
+  "shortcuts": {"new": "g", "find": "off", "focus": "x", "sessions": "off"}
+}
+```
+
+`new`, `find` and `focus` (moving between the sidebar and the session) each take one character, or `"off"`. `sessions` is `⌥1`-`⌥9`, and is `"on"` or `"off"`. Anything you leave out keeps its default. These can't be used, and go back to the default with a message:
+
+- `b d f m o p t v w y`, in either case, because Claude Code uses them with Option
+- `[` and `]`, because terminals use them to start control codes
+- `1`-`9` while `sessions` is on
+- the same key for two shortcuts: both go back to their defaults
+
 ## Commands
 
 - `deckrail`: open, or come back to running sessions
 - `deckrail status`: list running sessions with status and name, even when deckrail is closed (missing status shows as `unknown`)
 - `deckrail status --json`: print running sessions as a JSON array of `name` and `status` objects (`[]` when none)
-- `deckrail doctor`: check tmux, Claude Code, settings and the sidebar crash log without starting sessions or changing files
+- `deckrail go NAME`: switch to a session from another terminal. Part of the name is enough if only one session has it, and case doesn't matter. If deckrail is closed, you'll see that session when you open it. Exits 1 and changes nothing when no session or several match.
+- `deckrail doctor`: check tmux, Claude Code, settings and the sidebar crash log (and on macOS, the Option key) without starting sessions or changing files
 - `deckrail reload`: restart the layout without touching sessions
 - `deckrail stop`: end every session and quit
 
 Set `DECKRAIL_CLAUDE` if `claude` isn't on your PATH. If the sidebar crashes it restarts itself and logs to `~/.local/state/deckrail/sidebar.log`.
 
-`doctor` reports all four checks even if one fails, and exits 1 when a problem is found (0 otherwise). A missing config is normal on first run; invalid JSON or ignored settings are reported without renaming or repairing the file. A non-empty sidebar crash log is reported with its path, not its potentially sensitive contents. Both paths honor `XDG_CONFIG_HOME` / `XDG_STATE_HOME` when set.
+`doctor` also lists the Option keys in your settings. It reports every check even if one fails, and exits 1 when a problem is found (0 otherwise). A missing config is normal on first run; invalid JSON or ignored settings are reported without renaming or repairing the file. A non-empty sidebar crash log is reported with its path, not its potentially sensitive contents. Both paths honor `XDG_CONFIG_HOME` / `XDG_STATE_HOME` when set.
+
+On macOS only, `doctor` also checks whether Option acts as Meta in Terminal or iTerm2 (reading preferences only, never changing them). It checks `TERM_PROGRAM`, falling back to `LC_TERMINAL` inside tmux. When it's off, the line is `FAIL` and names the exact setting to turn on (as above). For another terminal, or when a profile can't be read (`unknown`), it prints a neutral `INFO` line and still exits 0. On Linux and Windows this check doesn't appear.
 
 ## How it works
 
 deckrail runs two private tmux servers: one owns your sessions, the other draws the layout. It doesn't read or change your tmux config or your own tmux sessions.
 
 Status comes from the files Claude Code keeps in `~/.claude/sessions`. deckrail only reads them, and sends nothing over the network. That format is undocumented, so a Claude Code update could break the status marks. If that happens, please open an issue.
+
+In **Other windows**, `i` brings a session into deckrail: the same conversation, in the same folder, with the same name. It can only run in one place, so deckrail asks first, then asks the other one to end and resumes it here once it's gone. On Windows you close it yourself, and deckrail opens it after that. Press `Esc` to stop waiting. On Windows, going to another session here stops it too. A session that's working or waiting for an answer is left alone. So is one that doesn't end within 10 seconds: it's never ended by force. If the conversation can't be opened here, the message shows the command that gets it back.
 
 In **Other windows**, Enter focuses a session in macOS Terminal, iTerm2, Ghostty, Konsole, or kitty.
 Konsole tab selection needs `busctl`. Raising the Konsole window also needs

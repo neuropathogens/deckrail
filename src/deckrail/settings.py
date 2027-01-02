@@ -30,9 +30,15 @@ THEMES = {
                      selected_text=231, working=130, alert=160, done=28),
 }
 
+# Keys pressed with Option from anywhere. "sessions" is 1-9 as a group.
+SHORTCUTS = {"new": "n", "find": "/", "focus": "s", "sessions": "on"}
+# Claude Code uses these letters with Option, and terminals start control codes with Option+[ and ].
+RESERVED = "bdfmoptvwy[]"
+
 DEFAULTS = {"title": "deckrail", "theme": "default", "permissions": "default", "width": 30,
             "hints": True, "branch": False, "notifications": False,
-            "sections": [], "collapsed": [], "themes": {}, "symbols": "unicode"}
+            "sections": [], "collapsed": [], "themes": {}, "symbols": "unicode",
+            "shortcuts": {}, "starting_points": []}
 
 
 def default_path():
@@ -40,9 +46,27 @@ def default_path():
     return os.path.join(base, "deckrail", "config.json")
 
 
+def valid_starting_point(item):
+    """Validate a saved starting point, including missing folders."""
+    return (
+        isinstance(item, dict)
+        and isinstance(item.get("name"), str)
+        and bool(item["name"].strip())
+        and isinstance(item.get("folder"), str)
+        and "\x00" not in item["folder"]
+        and os.path.isabs(item["folder"])
+        and isinstance(item.get("model"), str)
+        and item["model"] in MODELS
+        and isinstance(item.get("permissions"), str)
+        and item["permissions"] in PERMISSIONS
+    )
+
+
 def valid(key, value):
     if type(value) is not type(DEFAULTS[key]):
         return False
+    if key == "starting_points":
+        return all(valid_starting_point(item) for item in value)
     if key == "permissions":
         return value in PERMISSIONS
     if key == "symbols":
@@ -52,6 +76,35 @@ def valid(key, value):
     if key in ("sections", "collapsed"):
         return all(isinstance(x, str) for x in value)
     return True
+
+
+def shortcuts(chosen):
+    """The key for each shortcut, or "off", and the names of the chosen ones that can't be used."""
+    keys = dict(SHORTCUTS)
+    keys.update((name, chosen[name]) for name in SHORTCUTS if name in chosen)
+    if keys["sessions"] not in ("on", "off"):
+        keys["sessions"] = "on"
+    for name in ("new", "find", "focus"):
+        key = keys[name]
+        if key != "off" and not (isinstance(key, str) and len(key) == 1 and "!" <= key <= "~"
+                                 and key.lower() not in RESERVED
+                                 and not (key in "123456789" and keys["sessions"] == "on")):
+            keys[name] = SHORTCUTS[name]
+    # Going back to a default can clash with another chosen key, so repeat until nothing does.
+    while True:
+        used = [keys[name] for name in ("new", "find", "focus") if keys[name] != "off"]
+        twice = [name for name in ("new", "find", "focus") if used.count(keys[name]) > 1]
+        if not twice:
+            return keys, [name for name in SHORTCUTS if name in chosen and keys[name] != chosen[name]]
+        keys.update((name, SHORTCUTS[name]) for name in twice)
+
+
+def ignored(values):
+    """The settings that can't be used, as they are shown to the user."""
+    names = [key for key in DEFAULTS if key in values and not valid(key, values[key])]
+    if "shortcuts" in values and "shortcuts" not in names:
+        names += ["shortcuts." + name for name in shortcuts(values["shortcuts"])[1]]
+    return names
 
 
 class Settings:
@@ -64,10 +117,9 @@ class Settings:
                 self.values = json.load(f)
             if not isinstance(self.values, dict):
                 raise ValueError("not an object")
-            ignored = [key for key in DEFAULTS
-                       if key in self.values and not valid(key, self.values[key])]
-            if ignored:
-                self.warning = ", ".join(ignored) + " ignored"
+            names = ignored(self.values)
+            if names:
+                self.warning = ", ".join(names) + " ignored"
         except FileNotFoundError:
             pass
         except (OSError, ValueError):
