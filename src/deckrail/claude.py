@@ -154,9 +154,39 @@ def find_conversation(session_id):
     return None
 
 
-def _parse_blocks(content):
+_HIDDEN_USER_TAG_RE = re.compile(
+    r"^\s*<(?:system-reminder|task-notification|local-command-caveat|local-command-stdout|bash-stdout)(?:\s[^>]*)?>"
+)
+_USER_COMMAND_TAG_RE = re.compile(
+    r"^\s*<(command-name|bash-input)(?:\s[^>]*)?>(.*?)</\1>",
+    re.DOTALL,
+)
+
+
+def _clean_user_text(text):
+    """Filter out Claude Code internal or output tags from a user text block."""
+    if _HIDDEN_USER_TAG_RE.match(text):
+        return None
+    m = _USER_COMMAND_TAG_RE.match(text)
+    if m:
+        cmd = m.group(2).strip()
+        return cmd or None
+    return text
+
+
+def _parse_blocks(content, role="user"):
+    def keep_text(text):
+        if not isinstance(text, str) or not text.strip():
+            return None
+        if role == "user":
+            text = _clean_user_text(text)
+            if not text or not text.strip():
+                return None
+        return text
+
     if isinstance(content, str):
-        return [("text", content)] if content.strip() else []
+        text = keep_text(content)
+        return [("text", text)] if text else []
     if not isinstance(content, list):
         return []
     blocks = []
@@ -165,8 +195,8 @@ def _parse_blocks(content):
             continue
         btype = item.get("type")
         if btype == "text":
-            text = item.get("text")
-            if isinstance(text, str) and text.strip():
+            text = keep_text(item.get("text"))
+            if text:
                 blocks.append(("text", text))
         elif btype == "tool_use":
             name = item.get("name")
@@ -204,7 +234,7 @@ def read_conversation(path):
                 role = msg.get("role") or obj.get("type")
                 if role not in ("user", "assistant"):
                     continue
-                blocks = _parse_blocks(msg.get("content"))
+                blocks = _parse_blocks(msg.get("content"), role)
                 if not blocks:
                     continue
                 if turns and turns[-1][0] == role:

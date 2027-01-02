@@ -2341,6 +2341,54 @@ class SaveConversationTests(unittest.TestCase):
         self.assertNotIn("META_NOISE", md)
         self.assertNotIn("/secret/path", md)
 
+    def test_read_conversation_filters_claude_tags_in_user_blocks(self):
+        sid = "sess-tags"
+        path = self._write_jsonl(sid, [
+            {"type": "user", "message": {"role": "user", "content": "<system-reminder>HIDDEN_REMINDER</system-reminder>"}},
+            {"type": "user", "message": {"role": "user", "content": "<task-notification>HIDDEN_TASK</task-notification>"}},
+            {"type": "user", "message": {"role": "user", "content": "<local-command-caveat>HIDDEN_CAVEAT</local-command-caveat>"}},
+            {"type": "user", "message": {"role": "user", "content": "<local-command-stdout>HIDDEN_CMD_OUT</local-command-stdout>"}},
+            {"type": "user", "message": {"role": "user", "content": "<bash-stdout>HIDDEN_BASH_OUT</bash-stdout>"}},
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "<system-reminder>BLOCK_REMINDER</system-reminder>"},
+                        {"type": "text", "text": "<div>Why is this misaligned?</div>"},
+                    ],
+                },
+            },
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "<command-name>/compact</command-name>\n<command-message>compact</command-message>",
+                },
+            },
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "<bash-input>git status</bash-input>",
+                },
+            },
+        ])
+        _, turns = claude.read_conversation(path)
+        md = claude.format_conversation_markdown("Tags", self.cwd, "2027-01-02 10:15", turns)
+        for hidden in (
+            "HIDDEN_REMINDER",
+            "HIDDEN_TASK",
+            "HIDDEN_CAVEAT",
+            "HIDDEN_CMD_OUT",
+            "HIDDEN_BASH_OUT",
+            "BLOCK_REMINDER",
+        ):
+            self.assertNotIn(hidden, md)
+        self.assertIn("<div>Why is this misaligned?</div>", md)
+        self.assertIn("/compact", md)
+        self.assertIn("git status", md)
+
     def test_sidebar_save_missing_and_existing_file(self):
         deck = sidebar.Deck(mock.Mock(), Settings(self.settings_path))
         deck.nav = [
