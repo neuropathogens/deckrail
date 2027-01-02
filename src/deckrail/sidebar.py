@@ -7,7 +7,7 @@ import threading
 import time
 import unicodedata
 
-from deckrail import claude, restore, terminals, tmux, windows
+from deckrail import claude, folders, restore, terminals, tmux, windows
 from deckrail.claude import NEEDS_YOU, WORKING
 from deckrail.settings import MODELS, PERMISSIONS, WIDTHS, Settings
 
@@ -118,6 +118,43 @@ def fit(s, n):
     while s and width(s) > n - 1:
         s = s[:-1]
     return s + "…" + " " * (n - 1 - width(s))
+
+
+def fit_tail(s, n):
+    """Fit a path into n columns, keeping the end when it has to be cut."""
+    if n <= 0:
+        return ""
+    s = "".join(c for c in s if c.isprintable())
+    if width(s) <= n:
+        return s + " " * (n - width(s))
+    while s and width(s) > n - 1:
+        s = s[1:]
+    return "…" + s + " " * (n - 1 - width(s))
+
+
+def display_folder(folder, home):
+    """Shorten a folder under home to ~/... for display."""
+    norm_home = os.path.normpath(home)
+    norm_folder = os.path.normpath(folder)
+    if os.path.normcase(norm_folder) == os.path.normcase(norm_home):
+        return "~"
+    prefix = norm_home + os.sep
+    if os.path.normcase(norm_folder).startswith(os.path.normcase(prefix)):
+        return "~" + os.sep + norm_folder[len(prefix):]
+    return norm_folder
+
+
+def match_folders(recent, text, home):
+    """Filter recent folders by the typed query, matching full or ~-shortened paths."""
+    if not text or text in ("~/", "~" + os.sep):
+        return list(recent)
+    query = text[2:] if text.startswith(("~/", "~" + os.sep)) else text
+    q = (query.rstrip("/\\") or query).casefold()
+    t = text.casefold()
+    expanded = os.path.expanduser(text).casefold()
+    return [f for f in recent
+            if q in f.casefold() or q in display_folder(f, home).casefold()
+            or t in display_folder(f, home).casefold() or expanded in f.casefold()]
 
 
 def short_duration(elapsed):
@@ -359,6 +396,8 @@ class Deck:
         self.to_main()
 
     def new(self, cwd=None, **options):
+        if cwd and os.path.isdir(cwd):
+            folders.record(cwd, self.settings.path)
         self.open_window(claude.command(self.settings, **options), cwd=cwd)
 
     def branch(self, r):
@@ -650,6 +689,72 @@ class Deck:
         finally:
             self.scr.timeout(250)
 
+    def pick_folder(self):
+        """Pick a recent folder with arrows or type a path with Tab completion."""
+        recent = folders.load(self.settings.path)
+        text = "~/"
+        selected = 0 if recent else None
+        top = 0
+        self.scr.timeout(-1)
+        try:
+            while True:
+                h, w = self.scr.getmaxyx()
+                home = os.path.expanduser("~")
+                matches = match_folders(recent, text, home)
+                if not matches:
+                    selected = None
+                elif selected is not None:
+                    selected = max(0, min(selected, len(matches) - 1))
+                self.scr.erase()
+                self.put(0, 0, fit(" Start in folder", w - 1), self.c(7) | curses.A_BOLD)
+                room = max(0, h - 4)
+                if matches and room:
+                    if selected is not None:
+                        if selected < top:
+                            top = selected
+                        elif selected >= top + room:
+                            top = selected - room + 1
+                    top = max(0, min(top, max(0, len(matches) - room)))
+                    for n, folder in enumerate(matches[top:top + room], top):
+                        attr = curses.A_REVERSE if n == selected else self.c(6)
+                        self.put(1 + n - top, 0, " " + fit_tail(display_folder(folder, home), w - 2), attr)
+                elif room:
+                    self.put(1, 0, fit(" Type a path, Tab to complete", w - 1), self.c(1))
+                hint = " ↑↓ pick  Tab complete" if matches else " Start in which folder? Tab"
+                self.put(h - 2, 0, fit(hint, w - 1), curses.A_BOLD)
+                shown = text
+                while width(shown) > w - 5:
+                    shown = shown[1:]
+                self.put(h - 1, 0, fit(" › " + shown + "▏", w - 1), curses.A_BOLD)
+                self.scr.refresh()
+                try:
+                    c = read_key(self.scr, -1)
+                except curses.error:
+                    continue
+                if shortcut_key(c) is not None:
+                    continue
+                if c in ("\n", "\r", curses.KEY_ENTER):
+                    if selected is not None and 0 <= selected < len(matches):
+                        return matches[selected]
+                    return text.strip()
+                if c == "\x1b":
+                    return None
+                if c == curses.KEY_DOWN and matches:
+                    selected = 0 if selected is None else min(selected + 1, len(matches) - 1)
+                elif c == curses.KEY_UP and matches:
+                    selected = len(matches) - 1 if selected is None else max(selected - 1, 0)
+                elif c in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                    text = text[:-1]
+                    selected = None
+                elif c == "\t":
+                    text = complete_folder(text)
+                    selected = None
+                elif isinstance(c, str) and c.isprintable():
+                    text += c
+                    selected = None
+        finally:
+            self.scr.timeout(250)
+
     def next_waiting(self):
         """Open the next session that is waiting, or else the next unread one."""
         # Start after the selected row and wrap around, so repeated presses move on.
@@ -795,7 +900,7 @@ class Deck:
         elif c == "N":
             self.choose_options()
         elif c == "f":
-            path = self.ask("Start in which folder? Tab", "~/", complete_folder)
+            path = self.pick_folder()
             if path:
                 path = os.path.expanduser(path)
                 self.new(path) if os.path.isdir(path) else self.say("No such folder")
@@ -878,7 +983,10 @@ class Deck:
         return ("$" if r.get("kind") == "shell" else "○"), self.c(1)
 
     def c(self, n):
-        return curses.color_pair(n)
+        try:
+            return curses.color_pair(n)
+        except curses.error:
+            return 0
 
     def draw_help(self, h, w):
         rows = []

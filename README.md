@@ -74,7 +74,7 @@ In the sidebar:
 | Key | Action |
 |---|---|
 | `↑` `↓` `Enter` | choose and open |
-| `n` / `f` | new session here / in another folder |
+| `n` / `f` | new session here / in another folder (pick a recent folder with `↑` `↓`, or type a path with `Tab`) |
 | `N` | new session with a model and permissions you choose, just for that one |
 | `d` | new session in the selected session's folder |
 | `b` | branch: open a copy of the selected conversation, leaving the original running |
@@ -94,7 +94,7 @@ In the sidebar:
 | `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |
 | `q` | quit; sessions keep running |
 
-After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json. Running sessions are skipped. Running `deckrail stop` clears the list.
+After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json. Running sessions are skipped. Running `deckrail stop` clears the list. Recent folders for `f` are saved privately in folders.json beside config.json.
 
 You can also click a row, section or setting. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
 

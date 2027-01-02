@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-from deckrail import claude, cli, restore, sidebar, terminals, tmux, wincurses, windows
+from deckrail import claude, cli, folders, restore, sidebar, terminals, tmux, wincurses, windows
 from deckrail.settings import PERMISSIONS, Settings
 
 
@@ -2144,6 +2144,91 @@ class RestoreTests(unittest.TestCase):
             deck.key("x")
         self.assertEqual(restore.load(), {})
 
+
+class RecentFolders(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = directory.name
+        self.settings_path = os.path.join(self.root, "config", "config.json")
+        self.dirs = []
+        for name in ("alpha", "beta", "gamma"):
+            path = os.path.join(self.root, name)
+            os.mkdir(path)
+            self.dirs.append(path)
+
+    def test_order_dedup_limit_and_privacy(self):
+        self.assertEqual(folders.load(self.settings_path), [])
+        for path in self.dirs:
+            folders.record(path, self.settings_path)
+        self.assertEqual(folders.load(self.settings_path), list(reversed(self.dirs)))
+        if os.name != "nt":
+            self.assertEqual(os.stat(folders.path(self.settings_path)).st_mode & 0o777, 0o600)
+
+        # Using an earlier folder again moves it to the front without duplicating it.
+        folders.record(self.dirs[0], self.settings_path)
+        self.assertEqual(folders.load(self.settings_path), [self.dirs[0], self.dirs[2], self.dirs[1]])
+
+        # Only the most recent LIMIT (15) folders are kept.
+        extra = []
+        for i in range(18):
+            path = os.path.join(self.root, f"proj-{i:02d}")
+            os.mkdir(path)
+            extra.append(path)
+            folders.record(path, self.settings_path)
+        loaded = folders.load(self.settings_path)
+        self.assertEqual(len(loaded), folders.LIMIT)
+        self.assertEqual(loaded, list(reversed(extra))[:folders.LIMIT])
+
+    def test_deleted_and_damaged_file(self):
+        for path in self.dirs:
+            folders.record(path, self.settings_path)
+        os.rmdir(self.dirs[1])
+        self.assertEqual(folders.load(self.settings_path), [self.dirs[2], self.dirs[0]])
+
+        with open(folders.path(self.settings_path), "w", encoding="utf-8") as f:
+            f.write("{damaged")
+        self.assertEqual(folders.load(self.settings_path), [])
+
+        with open(folders.path(self.settings_path), "w", encoding="utf-8") as f:
+            json.dump({"not": "a list"}, f)
+        self.assertEqual(folders.load(self.settings_path), [])
+
+    def test_pick_recent_folder_narrow_and_type_new_path(self):
+        for path in self.dirs:
+            folders.record(path, self.settings_path)
+        deck = sidebar.Deck(mock.Mock(), Settings(self.settings_path))
+        deck.scr.getmaxyx.return_value = (20, 80)
+
+        # Arrow down to second most recent (beta) and press Enter.
+        deck.scr.get_wch.side_effect = [sidebar.curses.KEY_DOWN, "\n"]
+        with mock.patch.object(deck, "open_window") as open_window, \
+             mock.patch.dict(os.environ, {"DECKRAIL_CLAUDE": "/bin/claude"}):
+            deck.key("f")
+        self.assertEqual(open_window.call_args.kwargs["cwd"], self.dirs[1])
+
+        # Type to narrow the list, then arrow down and Enter to pick the match.
+        deck.scr.get_wch.side_effect = [*list("gam"), sidebar.curses.KEY_DOWN, "\n"]
+        with mock.patch.object(deck, "open_window") as open_window, \
+             mock.patch.dict(os.environ, {"DECKRAIL_CLAUDE": "/bin/claude"}):
+            deck.key("f")
+        self.assertEqual(open_window.call_args.kwargs["cwd"], self.dirs[2])
+
+        # Typing a new path (even with existing recent folders) opens the typed path.
+        fresh = os.path.join(self.root, "fresh")
+        os.mkdir(fresh)
+        deck.scr.get_wch.side_effect = ["\x7f", "\x7f", *list(fresh), "\n"]
+        with mock.patch.object(deck, "open_window") as open_window, \
+             mock.patch.dict(os.environ, {"DECKRAIL_CLAUDE": "/bin/claude"}):
+            deck.key("f")
+        self.assertEqual(open_window.call_args.kwargs["cwd"], fresh)
+        self.assertEqual(folders.load(self.settings_path)[0], fresh)
+
+        # Esc cancels without opening anything.
+        deck.scr.get_wch.side_effect = ["\x1b", sidebar.curses.error("no input")]
+        with mock.patch.object(deck, "open_window") as open_window:
+            deck.key("f")
+        open_window.assert_not_called()
 
 
 if __name__ == "__main__":
