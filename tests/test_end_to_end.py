@@ -476,6 +476,30 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: "Start in which folder?" not in d.sidebar(), "the cancelled folder prompt")
         self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 2)
 
+    def test_keys_on_a_section_name(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        d.type("\x1bn")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+
+        def windows():
+            return d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}").split()
+
+        first, second = windows()
+        self.focus_sidebar()
+        d.type("mWork\n")                    # the second session, which is the open one
+        d.wait(lambda: "▾ Work" in d.sidebar() and "▾ Sessions" in d.sidebar(), "a second section")
+        d.type("k\n")                        # onto the section name, then collapse it
+        d.wait(lambda: "▸ Work" in d.sidebar(), "the collapsed section")
+        d.type("x")
+        d.wait(lambda: "All in Work" in d.sidebar() and "Close 1 session? y/n" in d.sidebar(), "the question")
+        d.type("n\n")
+        d.wait(lambda: "Close 1 session?" not in d.sidebar(), "the answer")
+        self.assertEqual(windows(), [first, second])
+        d.type("xy\n")
+        d.wait(lambda: windows() == [first], "the section to close")
+        d.wait(lambda: "Work" not in d.sidebar() and "▾ Sessions" in d.sidebar(), "the other section to stay")
+
     def test_session_marks(self):
         d = self.d
         d.wait(lambda: "○ api" in d.sidebar(), "the first session")

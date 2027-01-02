@@ -1721,6 +1721,108 @@ class Rows(unittest.TestCase):
         self.assertEqual(self.deck.selected, {"@1", "@2"})
         self.assertIn("@1", self.deck.remembered)
 
+    def section(self, name, windows, sessions=(), key="x", answer="y", returncode=0):
+        """Press a key on a section header. Returns the prompts and the tmux calls."""
+        self.refresh(windows, sessions)
+        self.deck.cursor = "section:" + name
+        with mock.patch.object(self.deck, "ask", return_value=answer) as ask, \
+             mock.patch.object(tmux, "sessions", return_value=mock.Mock(returncode=returncode)) as tm:
+            self.deck.key(key)
+        return [c.args[0] for c in ask.call_args_list], [c.args for c in tm.call_args_list]
+
+    WORK = [window("@1", 1, active="1", label="a"), window("@2", 2, section="Work", label="b"),
+            window("@3", 3, section="Work", label="c")]
+
+    def test_x_on_a_header_closes_the_section(self):
+        prompts, calls = self.section("Work", self.WORK, [{"pid": 2, "status": "busy"}])
+        self.assertEqual(prompts, ["All in Work\nClose 2 (1 working)? y/n"])
+        self.assertEqual(calls, [("kill-window", "-t", "@2"), ("kill-window", "-t", "@3")])
+
+    def test_x_on_a_header_counts_a_single_session(self):
+        prompts, calls = self.section("Sessions", self.WORK)
+        self.assertEqual(prompts, ["All in Sessions\nClose 1 session? y/n"])
+        self.assertEqual(calls, [("kill-window", "-t", "@1")])
+
+    def test_x_on_a_collapsed_header_names_the_section_and_closes_hidden_sessions(self):
+        self.deck.toggle("Work")
+        prompts, calls = self.section("Work", self.WORK)
+        self.assertEqual(self.visible(), ["Work", "Sessions", "a"])
+        self.assertEqual(prompts, ["All in Work\nClose 2 sessions? y/n"])
+        self.assertEqual(len(calls), 2)
+
+    def test_saying_no_on_a_header_changes_nothing(self):
+        for key, answer in (("x", "n"), ("x", ""), ("x", None), ("m", None)):
+            with self.subTest(key=key, answer=answer):
+                prompts, calls = self.section("Work", self.WORK, key=key, answer=answer)
+                self.assertEqual(len(prompts), 1)
+                self.assertEqual(calls, [])
+
+    def test_m_on_a_header_moves_the_section(self):
+        prompts, calls = self.section("Work", self.WORK, key="m", answer="Later")
+        self.assertEqual(prompts, ["Section (blank = none)"])
+        self.assertEqual([c[-3:] for c in calls if "@section" in c],
+                         [("@2", "@section", "Later"), ("@3", "@section", "Later")])
+        self.assertNotIn("@1", [value for c in calls for value in c])
+
+    def test_u_on_a_header_marks_the_section_as_read(self):
+        self.refresh(self.WORK, [])
+        self.deck.unread = {"@1", "@2", "@3"}
+        self.deck.manual_unread = {"@2"}
+        self.deck.toggle("Work")
+        self.deck.arrange()
+        self.assertEqual(self.visible(), ["Work", "b", "c", "Sessions", "a"])
+        self.deck.cursor = "section:Work"
+        self.deck.key("u")
+        self.assertEqual((self.deck.unread, self.deck.manual_unread), ({"@1"}, set()))
+        self.assertEqual(self.visible(), ["Work", "Sessions", "a"])
+        self.assertEqual(self.deck.msg, "Marked 2 as read")
+        self.deck.key("u")
+        self.assertEqual(self.deck.msg, "Nothing unread here")
+        self.assertEqual(self.deck.unread, {"@1"})
+
+    def test_sessions_from_elsewhere_are_read_but_never_closed_or_moved(self):
+        elsewhere = [{"pid": 8, "name": "other"}, {"pid": 9, "name": "job", "kind": "background", "sessionId": "abcdefgh"}]
+        for name, row in (("Other windows", "p8"), ("Background", "p9")):
+            for key in "xm":
+                with self.subTest(section=name, key=key):
+                    prompts, calls = self.section(name, self.WORK, elsewhere, key=key)
+                    self.assertEqual((prompts, calls), ([], []))
+                    self.assertEqual(self.deck.msg, "Only sessions opened here")
+            self.deck.unread = {row}
+            self.deck.key("u")
+            self.assertEqual(self.deck.unread, set())
+
+    def test_header_keys_only_affect_what_the_filter_shows(self):
+        self.deck.search = "c"
+        prompts, calls = self.section("Work", self.WORK)
+        self.assertEqual(prompts, ["All in Work\nClose 1 session? y/n"])
+        self.assertEqual(calls, [("kill-window", "-t", "@3")])
+        self.deck.unread = {"@2", "@3"}
+        self.deck.cursor = "section:Work"
+        self.deck.key("u")
+        self.assertEqual(self.deck.unread, {"@2"})
+
+    def test_selected_sessions_come_before_the_header(self):
+        self.refresh(self.WORK, [])
+        self.deck.selected = {"@1"}
+        self.deck.cursor = "section:Work"
+        with mock.patch.object(self.deck, "ask", return_value="y"), \
+             mock.patch.object(tmux, "sessions", return_value=mock.Mock(returncode=0)) as tm:
+            self.deck.key("x")
+        tm.assert_called_once_with("kill-window", "-t", "@1")
+
+    def test_the_question_stays_visible_under_a_long_section_name(self):
+        self.refresh([window("@1", 1, section="A section with a very long name", label="a")], [])
+        self.deck.cursor = self.deck.nav[0]["key"]
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (24, 24)
+        with mock.patch.object(self.deck, "c", return_value=0), \
+             mock.patch.object(sidebar, "read_key", side_effect=["n", "\n"]):
+            self.deck.key("x")
+        drawn = {call.args[0]: call.args[2] for call in self.deck.scr.addstr.call_args_list}
+        self.assertTrue(drawn[21].startswith(" All in A section"))
+        self.assertEqual(drawn[22].strip(), "Close 1 session? y/n")
+
     def test_close_several_when_one_fails(self):
         self.refresh([window("@1", 1, label="One"), window("@2", 2, label="Two")], [])
         self.deck.selected = {"@1", "@2"}
