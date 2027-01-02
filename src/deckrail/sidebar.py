@@ -291,6 +291,7 @@ class Deck:
         self.bringing = None    # the session that is being brought in from another window
         self.press = None       # (key, screen y) of the session the mouse button is held on
         self.focused = False
+        self.terminal_theme = ""
         self.unread = set()
         self.manual_unread = set()
         self.selected = set()
@@ -314,6 +315,7 @@ class Deck:
 
     # ---- data -------------------------------------------------------------
     def refresh(self):
+        self.update_terminal_theme()
         attached, extra = claude.discover(self.procs)
         pane_id = tmux.split_pane_id()
         split_win = tmux.split_window_id() if pane_id else ""
@@ -396,6 +398,18 @@ class Deck:
         if count != self.titled:
             self.titled = count
             tmux.ui("set", "-t", "deck", "set-titles-string", "(%d) deckrail" % count if count else "deckrail")
+
+    def update_terminal_theme(self):
+        """Use a reported terminal theme when configured, otherwise keep the saved theme."""
+        theme = ""
+        if self.settings["terminal_themes"]:
+            result = tmux.ui("list-clients", "-t", "deck", "-F", "#{client_theme}")
+            reported = result.stdout.strip() if not result.returncode else ""
+            if reported in ("light", "dark"):
+                theme = reported
+        if theme != self.terminal_theme:
+            self.terminal_theme = theme
+            self.paint()
 
     def git_branch(self, cwd):
         if not isinstance(cwd, str) or not cwd:
@@ -1733,7 +1747,7 @@ class Deck:
         self.scr.refresh()
 
     def paint(self):
-        t = self.settings.theme()
+        t = self.settings.theme(self.terminal_theme)
         if curses.COLORS < 256:  # only the terminal's own eight colors
             t = dict(t, background=-1, text=-1, strong=-1, muted=-1, selected_background=-1, selected_text=-1,
                      working=3, alert=1, done=2)
