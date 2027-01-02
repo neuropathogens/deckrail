@@ -9,7 +9,7 @@ import threading
 import time
 import unicodedata
 
-from deckrail import claude, folders, restore, terminals, tmux, windows
+from deckrail import claude, folder_opener, folders, restore, terminals, tmux, windows
 from deckrail.claude import NEEDS_YOU, WORKING
 from deckrail.settings import MODELS, PERMISSIONS, WIDTHS, Settings, shortcuts, valid_starting_point
 from deckrail.settings import SHORTCUTS as DEFAULT_KEYS
@@ -57,7 +57,7 @@ HELP = [
         "↑/k ↓/j select  w next", "Enter open  1-9 switch", "Space select/toggle",
         "b copy c mark r resume", "n new d same f pick", "N pick model  s shell",
         "e name x close t note", "* star  u mark unread", "m section  i bring in",
-        "J/K move  P saved", "Esc clear / to session", ", settings   / search",
+        "J/K move  P saved", "Esc clear  / search", "o folder  , settings",
         "q quit  S save v split",
     ]),
     ("Settings", [
@@ -1480,6 +1480,8 @@ class Deck:
                 self.new(cwd)
         elif c == "b" and r:
             self.branch(r)
+        elif c == "o" and r:
+            folder_opener.launch(r.get("cwd"), self.settings["folder_opener"], self.say)
         elif c == "v" and r:
             self.toggle_split(r)
         elif c == "S" and r:

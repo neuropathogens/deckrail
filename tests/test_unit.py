@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest import mock
 
-from deckrail import claude, cli, folders, restore, settings, sidebar, terminals, tmux, wincurses, windows
+from deckrail import claude, cli, folder_opener, folders, restore, settings, sidebar, terminals, tmux, wincurses, windows
 from deckrail.settings import PERMISSIONS, Settings
 
 
@@ -1532,7 +1532,7 @@ class Rows(unittest.TestCase):
         self.assertIn("Alt+1-9 switch session" if tmux.WINDOWS else "⌥1-9 switch session", lines)
         self.assertIn("J/K move  P saved", lines)
         self.assertIn("Space select/toggle", lines)
-        self.assertIn("Esc clear / to session", lines)
+        self.assertIn("Esc clear  / search", lines)
         self.assertIn("Esc or , or q  back", lines)
         self.assertNotIn("…", "".join(lines))
         with mock.patch.object(self.deck, "to_main") as focus:
@@ -2084,6 +2084,11 @@ class Rows(unittest.TestCase):
                 self.deck.key("f")
             new.assert_called_once()
             self.assertEqual(os.path.normpath(new.call_args.args[0]), os.path.normpath(target))
+
+    def test_help_keeps_search_and_gives_folder_its_own_line(self):
+        lines = [line for _, group in sidebar.HELP for line in group]
+        self.assertTrue(any("/ search" in line for line in lines))
+        self.assertIn("o folder  , settings", lines)
 
     def test_d_opens_session_in_selected_sessions_folder(self):
         with tempfile.TemporaryDirectory() as root:
@@ -4301,6 +4306,69 @@ class PlainSymbols(unittest.TestCase):
             for _y, _x, text in drawn:
                 self.assertTrue(text.isascii())
             self.assertTrue(any("Start in which folder? Tab" in t for _y, _x, t in drawn))
+
+
+class FolderOpener(unittest.TestCase):
+    def test_commands_keep_folder_as_one_argument(self):
+        folder = "a folder $(example)"
+        for platform, program in (("darwin", "open"), ("win32", "explorer"), ("linux", "xdg-open")):
+            self.assertEqual(folder_opener.command(folder, platform=platform), [program, folder])
+        self.assertEqual(folder_opener.command(folder, ["code", "--reuse-window"]),
+                         ["code", "--reuse-window", folder])
+
+    def test_invalid_folder_and_missing_program(self):
+        report = mock.Mock()
+        with mock.patch.object(folder_opener.os.path, "isdir", return_value=False):
+            folder_opener.launch("missing", [], report)
+        report.assert_called_with("No such folder")
+        with mock.patch.object(folder_opener.os.path, "isdir", return_value=True), \
+                mock.patch.object(folder_opener.shutil, "which", return_value=None), \
+                mock.patch.object(folder_opener.threading, "Thread") as thread:
+            folder_opener.launch("folder", ["missing"], report)
+            thread.call_args.kwargs["target"]()
+        report.assert_called_with("Folder opener not found: missing")
+
+    def test_windows_ignores_explorer_exit_code(self):
+        report = mock.Mock()
+        with mock.patch.object(folder_opener.sys, "platform", "win32"), \
+                mock.patch.object(folder_opener.os.path, "isdir", return_value=True), \
+                mock.patch.object(folder_opener.shutil, "which", return_value="explorer.exe"), \
+                mock.patch.object(folder_opener.subprocess, "Popen") as popen, \
+                mock.patch.object(folder_opener.threading, "Thread") as thread:
+            popen.return_value.wait.return_value = 1
+            folder_opener.launch("folder", [], report)
+            thread.call_args.kwargs["target"]()
+        report.assert_not_called()
+
+    def test_windows_custom_opener_uses_safe_working_directory(self):
+        with tempfile.TemporaryDirectory() as parent:
+            folder = os.path.join(parent, "a&calc")
+            os.mkdir(folder)
+            report = mock.Mock()
+            with mock.patch.object(folder_opener.sys, "platform", "win32"), \
+                    mock.patch.object(folder_opener.shutil, "which", return_value="code.cmd"), \
+                    mock.patch.object(folder_opener.subprocess, "Popen") as popen, \
+                    mock.patch.object(folder_opener.threading, "Thread") as thread:
+                popen.return_value.wait.return_value = 0
+                folder_opener.launch(folder, ["code"], report)
+                thread.call_args.kwargs["target"]()
+            self.assertEqual(popen.call_args.args[0], ["code.cmd", "."])
+            self.assertEqual(popen.call_args.kwargs["cwd"], folder)
+            report.assert_not_called()
+
+    def test_settings_and_slow_editor(self):
+        self.assertTrue(settings.valid("folder_opener", ["code"]))
+        self.assertFalse(settings.valid("folder_opener", [""]))
+        report = mock.Mock()
+        with mock.patch.object(folder_opener.os.path, "isdir", return_value=True), \
+                mock.patch.object(folder_opener.shutil, "which", return_value="code"), \
+                mock.patch.object(folder_opener.subprocess, "Popen") as popen, \
+                mock.patch.object(folder_opener.threading, "Thread") as thread:
+            popen.return_value.wait.side_effect = subprocess.TimeoutExpired("code", 10)
+            folder_opener.launch("folder", ["code"], report)
+            thread.call_args.kwargs["target"]()
+        popen.assert_called_once()
+        report.assert_not_called()
 
 
 if __name__ == "__main__":

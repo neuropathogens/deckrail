@@ -38,7 +38,7 @@ RESERVED = "bdfmoptvwy[]"
 DEFAULTS = {"title": "deckrail", "theme": "default", "permissions": "default", "width": 30,
             "hints": True, "branch": False, "notifications": False,
             "sections": [], "collapsed": [], "themes": {}, "symbols": "unicode",
-            "shortcuts": {}, "starting_points": []}
+            "shortcuts": {}, "starting_points": [], "folder_opener": []}
 
 
 def default_path():
@@ -67,6 +67,8 @@ def valid(key, value):
         return False
     if key == "starting_points":
         return all(valid_starting_point(item) for item in value)
+    if key == "folder_opener":
+        return all(isinstance(arg, str) and arg.strip() and "\0" not in arg for arg in value)
     if key == "permissions":
         return value in PERMISSIONS
     if key == "symbols":
