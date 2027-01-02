@@ -550,7 +550,8 @@ class EndToEnd(unittest.TestCase):
 
     def test_chosen_shortcuts(self):
         d = self.d
-        d.wait(lambda: "○ api" in d.sidebar() and "⌥n new" in d.sidebar(), "the first session")
+        option = "Alt+" if WINDOWS else "⌥"
+        d.wait(lambda: "○ api" in d.sidebar() and option + "n new" in d.sidebar(), "the first session")
 
         def pane():
             return d.tmux("ui", "display", "-p", "-t", "deck", "#{pane_index}").strip()
@@ -561,9 +562,11 @@ class EndToEnd(unittest.TestCase):
             json.dump({"shortcuts": {"new": "g", "find": "off", "focus": ";", "sessions": "off"}}, f)
         self.assertEqual(d.cli("reload").returncode, 0)
         d.open()
-        d.wait(lambda: "⌥g new" in d.sidebar() and "⌥; sidebar" in d.sidebar(), "the new keys in the hints")
-        self.assertNotIn("⌥1-9", d.sidebar())
-        keys = [line.split()[3].strip('"') for line in d.tmux("ui", "list-keys", "-T", "root").splitlines()]
+        d.wait(lambda: option + "g new" in d.sidebar() and option + "; sidebar" in d.sidebar(),
+               "the new keys in the hints")
+        self.assertNotIn(option + "1-9", d.sidebar())
+        listed = d.tmux("ui", "list-keys", "-T", "root").splitlines()
+        keys = [line.split(" root ")[1].split()[0].strip('"') for line in listed]
         # tmux has its own Option bindings for the mouse.
         self.assertEqual({key for key in keys if key.startswith("M-") and "Mouse" not in key}, {"M-g", "M-;"})
 

@@ -2308,11 +2308,13 @@ class ChosenShortcuts(unittest.TestCase):
 
     def test_bindings_keep_the_codes_sent_to_the_sidebar(self):
         keys = settings.shortcuts({"new": "g", "find": "off", "focus": ";", "sessions": "off"})[0]
-        self.assertEqual(cli.shortcut_bindings(keys), [
-            ["unbind", "-n", "M-n"], ["unbind", "-n", "M-/"], ["unbind", "-n", "M-s"],
-            *(["unbind", "-n", "M-" + c] for c in "123456789"),
-            ["bind", "-n", "M-g", "send-keys", "-t", "deck:0.0", "Escape", "n"],
-            ["bind", "-n", "M-\\;", "if", "-F", "#{pane_at_left}", "select-pane -R", "select-pane -L"]])
+        for on_windows, semicolon in ((False, "M-\\;"), (True, "M-;")):
+            with self.subTest(windows=on_windows), mock.patch.object(tmux, "WINDOWS", on_windows):
+                self.assertEqual(cli.shortcut_bindings(keys), [
+                    ["unbind", "-n", "M-n"], ["unbind", "-n", "M-/"], ["unbind", "-n", "M-s"],
+                    *(["unbind", "-n", "M-" + c] for c in "123456789"),
+                    ["bind", "-n", "M-g", "send-keys", "-t", "deck:0.0", "Escape", "n"],
+                    ["bind", "-n", semicolon, "if", "-F", "#{pane_at_left}", "select-pane -R", "select-pane -L"]])
         # A key can move to one that another shortcut gave up, so every unbind comes first.
         swapped = cli.shortcut_bindings(settings.shortcuts({"new": "s", "focus": "n"})[0])
         self.assertEqual([c[0] for c in swapped], ["unbind", "unbind", "bind", "bind"])

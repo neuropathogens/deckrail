@@ -21,7 +21,8 @@ def pane(name):
 def shortcut_bindings(keys):
     """tmux commands that change the bindings in ui.conf to the keys from the settings."""
     def key(c):
-        return "M-" + ("\\;" if c == ";" else c)  # a plain ; would end the command
+        # tmux ends the command at a plain ; and psmux doesn't know the key with a backslash.
+        return "M-" + ("\\;" if c == ";" and not tmux.WINDOWS else c)
     changed = [name for name in ("new", "find", "focus") if keys[name] != settings.SHORTCUTS[name]]
     commands = [["unbind", "-n", key(settings.SHORTCUTS[name])] for name in changed]
     if keys["sessions"] == "off":
