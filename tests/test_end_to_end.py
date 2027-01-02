@@ -307,6 +307,29 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: d.sidebar().count("○ api") == 3, "a third session")
         self.assertIn("args=[]", d.tmux("s", "capture-pane", "-p", "-J", "-t", "main"))
 
+    def test_editing_the_config_file(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        path = os.path.join(d.home, ".config", "deckrail", "config.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+
+        def save(text):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+
+        def width():
+            return d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_width}").strip()
+
+        save('{"title": "Mine", "theme": "midnight", "width": 36}')
+        d.wait(lambda: width() == "36" and "Mine" in d.sidebar() and "48;5;17" in d.sidebar("-e"),
+               "the edited settings")
+        save('{"title": "Yours",')
+        d.wait(lambda: "config.json: error, line 1" in d.sidebar(), "the message")
+        self.assertIn("Mine", d.sidebar())
+        self.assertEqual(width(), "36")
+        save('{"title": "Yours", "width": 32}')
+        d.wait(lambda: width() == "32" and "Yours" in d.sidebar() and "error" not in d.sidebar(), "the fixed file")
+
     def focus_sidebar(self):
         def focused():
             return self.d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_active}").strip() == "1"

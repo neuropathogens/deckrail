@@ -1871,6 +1871,135 @@ class Preferences(unittest.TestCase):
                              tmux.program("/my apps/claude", "--permission-mode", "auto", "--resume"))
 
 
+class LiveConfig(unittest.TestCase):
+    """config.json edited while the sidebar is open."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path = os.path.join(d.name, "config.json")
+        self.edits = 0
+        self.deck = sidebar.Deck(mock.Mock(), Settings(self.path))
+        self.deck.scr.getmaxyx.return_value = (24, 30)
+        self.paint, self.resize = mock.Mock(), mock.Mock()
+        self.deck.paint, self.deck.resize = self.paint, self.resize
+        for patch in (mock.patch.object(tmux, "ui"),
+                      mock.patch.object(claude, "discover", return_value=([], []))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def edit(self, text, encoding="utf-8"):
+        with open(self.path, "w", encoding=encoding) as f:
+            f.write(text)
+        self.edits += 1  # saves this close together could share a modification time
+        os.utime(self.path, (self.edits, self.edits))
+
+    def wait(self):
+        """A few seconds' worth of refreshes."""
+        for _ in range(3):
+            self.deck.refresh()
+
+    def text(self):
+        with open(self.path, encoding="utf-8") as f:
+            return f.read()
+
+    def screen(self):
+        self.deck.scr.reset_mock()
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        return "\n".join(c.args[2] for c in self.deck.scr.addstr.call_args_list)
+
+    def change(self, name):
+        self.deck.editing = [n for n, _ in sidebar.SETTINGS].index(name)
+        self.deck.key("l")
+
+    def test_theme_and_width_apply_without_a_reload(self):
+        self.edit('{"theme": "midnight", "width": 40, "title": "Mine"}')
+        self.wait()
+        self.wait()  # applied once
+        self.paint.assert_called_once_with()
+        self.resize.assert_called_once_with()
+        self.assertIn("Mine", self.screen())
+        self.edit('{"theme": "midnight", "width": 40, "themes": {"midnight": {"background": 24}}}')
+        self.wait()
+        self.assertEqual((self.paint.call_count, self.resize.call_count), (2, 1))
+
+    def test_broken_file_keeps_the_last_good_settings_until_fixed(self):
+        self.edit('{"width": 40}')
+        self.wait()
+        self.edit('{"width": 48,\n')  # half typed
+        self.wait()
+        self.assertEqual(self.deck.settings["width"], 40)
+        self.deck.msg_until = 0  # the message stays as long as the mistake does
+        self.assertIn("config.json: error, line 2", self.screen())
+        self.assertEqual(self.text(), '{"width": 48,\n')
+        self.assertFalse(os.path.exists(self.path + ".broken"))
+        self.assertEqual(Settings(self.path, rename=False)["width"], 30)  # as the session pane reads it
+        self.assertTrue(os.path.exists(self.path))
+        self.edit('{"width": 48}')
+        self.wait()
+        self.assertEqual(self.deck.settings["width"], 48)
+        self.assertNotIn("error", self.screen())
+        self.assertEqual(self.resize.call_count, 2)
+
+    def test_changing_a_setting_keeps_edits_made_to_the_file(self):
+        self.deck.settings["hints"] = True
+        self.edit('{"theme": "midnight", "width": 40, "mine": 1}')
+        self.change("width")  # before any refresh: it carries on from the file's 40
+        self.assertEqual(json.loads(self.text()), {"theme": "midnight", "width": 48, "mine": 1})
+        self.paint.assert_called_once_with()
+        self.resize.assert_called_once_with()
+        self.edit('{"width": 48, "title": "Mine"}')
+        self.deck.toggle("Work")  # other saves keep them too
+        self.assertEqual(json.loads(self.text()), {"width": 48, "title": "Mine", "collapsed": ["Work"]})
+        self.wait()
+        self.assertEqual(self.paint.call_count, 2)  # and what they took in gets applied
+
+    def test_nothing_is_written_while_the_file_has_a_mistake(self):
+        broken = '{"width": 40,}'
+        self.edit(broken)
+        self.change("hints")
+        self.assertIn("config.json: error, line 1", self.screen())
+        self.assertTrue(self.deck.settings["hints"])
+        self.deck.toggle("Work")  # still folds, but only here
+        self.assertEqual(self.deck.settings["collapsed"], ["Work"])
+        self.assertEqual(self.text(), broken)
+        self.edit("{}")
+
+        def type_name(*args):
+            self.edit(broken)  # the file breaks while the name is being typed
+            return "Mine"
+
+        with mock.patch.object(self.deck, "ask", side_effect=type_name):
+            self.change("title")
+        self.assertEqual(self.deck.settings["title"], "deckrail")
+        self.assertEqual(self.text(), broken)
+        self.assertFalse(os.path.exists(self.path + ".broken"))
+
+    def test_own_writes_are_not_read_again(self):
+        self.change("hints")
+        with mock.patch.object(json, "load", wraps=json.load) as load:
+            self.wait()
+            load.assert_not_called()
+            self.edit('{"hints": true}')
+            self.wait()
+            self.wait()
+            load.assert_called_once()
+
+    def test_bom_bad_value_and_deleted_file(self):
+        self.edit('{"width": 40, "title": "Mine"}', "utf-8-sig")
+        self.wait()
+        self.assertEqual(self.deck.settings["width"], 40)
+        self.edit('{"width": 500, "title": "Mine"}')
+        self.wait()
+        self.assertEqual((self.deck.settings["width"], self.deck.msg), (30, "width ignored"))
+        os.remove(self.path)
+        self.wait()
+        self.assertEqual(self.deck.settings["title"], "Mine")
+        self.change("hints")
+        self.assertEqual(json.loads(self.text()), {"width": 500, "title": "Mine", "hints": False})
+
+
 class OptionKeys(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()

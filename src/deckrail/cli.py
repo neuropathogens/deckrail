@@ -62,7 +62,7 @@ def main_pane():
     while True:
         if tmux.sessions("has-session", "-t", "main").returncode:
             r = tmux.sessions("new-session", "-d", "-s", "main", "-c", os.getcwd(),
-                              *claude.command(Settings()))
+                              *claude.command(Settings(rename=False)))
             if r.returncode:
                 print("Could not start a session: " + r.stderr.strip())
                 time.sleep(3)
@@ -83,7 +83,7 @@ def check_config():
     try:
         if not stat.S_ISREG(os.stat(path).st_mode):
             return False, "not a regular file: " + path
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             values = json.load(f)
     except FileNotFoundError:
         if os.path.lexists(path):
