@@ -174,6 +174,7 @@ The Option keys that work from anywhere can be changed too, for example when you
 
 - `deckrail`: open, or come back to running sessions
 - `deckrail status`: list running sessions with status and name, even when deckrail is closed (missing status shows as `unknown`)
+- `deckrail status --count`: print waiting and working counts for a prompt or status bar. Exits 0 when a session is waiting, 1 when none is waiting, and 2 on a command or setup error. Prints nothing when all sessions are idle. Cannot be combined with `--json`.
 - `deckrail status --json`: print running sessions as a JSON array of `name` and `status` objects (`[]` when none)
 - `deckrail go NAME`: switch to a session from another terminal. Part of the name is enough if only one session has it, and case doesn't matter. If deckrail is closed, you'll see that session when you open it. Exits 1 and changes nothing when no session or several match.
 - `deckrail doctor`: check tmux, Claude Code, settings and the sidebar crash log without starting sessions or changing files
