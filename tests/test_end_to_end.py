@@ -15,6 +15,7 @@ WINDOWS = sys.platform == "win32"
 if not WINDOWS:
     import fcntl
     import pty
+    import signal
     import termios
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
@@ -168,12 +169,15 @@ class EndToEnd(unittest.TestCase):
         with open(session, "w") as f:
             json.dump(info, f)
         saved = os.path.join(d.home, ".config", "deckrail", "sessions.json")
+        given = {"star": "1", "section": "My work", "mark": "blue", "label": "backend"}
+        for name, value in given.items():
+            d.tmux("s", "set", "-w", "-t", "main:", "@" + name, value)
 
         def snapshot_updated():
             # The first refresh may have saved the original fake session ID.
             try:
                 with open(saved) as f:
-                    return json.load(f) == {"old-id": {"cwd": d.project, "name": "api"}}
+                    return json.load(f) == {"old-id": dict(given, cwd=d.project, name="backend", star=True)}
             except FileNotFoundError:
                 return False
 
@@ -187,10 +191,12 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: not d.tmux("ui", "list-sessions") and not d.tmux("s", "list-sessions"),
                "both servers to stop")
         d.open()
-        d.wait(lambda: b"Resume 'api' (old-id)" in d.output, "restore question")
+        d.wait(lambda: b"Resume 'backend' (old-id)" in d.output, "restore question")
         self.assertFalse(d.tmux("s", "list-windows"))
         d.type("y\n")
         d.wait(lambda: "--resume old-id" in d.tmux("s", "capture-pane", "-p"), "resume argument")
+        for name, value in given.items():
+            d.wait(lambda: d.tmux("s", "display", "-p", "-t", "main:", "#{@%s}" % name).strip() == value, name)
 
     def test_a_working_day(self):
         d = self.d
@@ -601,6 +607,97 @@ class EndToEnd(unittest.TestCase):
         self.focus_sidebar()
         d.type("c\x7f\x7f\x7f\n")
         d.wait(lambda: "●" not in d.sidebar(), "the cleared mark")
+
+    def test_split_view_side_by_side(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        d.type("\x1bn")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+        first, second = d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}").split()
+
+        def active_in(session):
+            return d.tmux("s", "display", "-p", "-t", session, "#{window_id}").strip()
+
+        def ui_panes():
+            return d.tmux("ui", "list-panes", "-t", "deck", "-F", "#{pane_index}").splitlines()
+
+        # Default 110-column window is too narrow for side-by-side panes (Windows refuses split view outright).
+        self.focus_sidebar()
+        d.type("v")
+        if WINDOWS:
+            d.wait(lambda: "isn't supported" in d.sidebar(), "Windows unsupported refusal")
+            return
+        d.wait(lambda: "too narrow" in d.sidebar(), "narrow-window refusal")
+        self.assertEqual(len(ui_panes()), 2)
+
+        def widen():
+            fcntl.ioctl(d.master, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 140, 0, 0))
+            os.killpg(d.proc.pid, signal.SIGWINCH)
+            d.wait(lambda: int(d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{window_width}").strip() or "0") >= 120,
+                   "widened terminal")
+
+        # Widen the terminal and open the split on the selected second session.
+        widen()
+        d.type("v")
+        d.wait(lambda: len(ui_panes()) == 3, "the side-by-side split pane")
+        self.assertEqual(active_in("main-split"), second)
+
+        # Both panes accept typing independently.
+        d.type("right-msg\n")
+        d.wait(lambda: "right-msg" in d.tmux("s", "capture-pane", "-p", "-t", "main-split:" + second),
+               "typing into right split pane")
+        d.tmux("ui", "select-pane", "-t", "deck:0.1")
+        d.type("left-msg\n")
+        d.wait(lambda: "left-msg" in d.tmux("s", "capture-pane", "-p", "-t", "main:" + active_in("main")),
+               "typing into left pane")
+
+        # Option+1 switches the last-used pane (right pane after focusing it).
+        d.tmux("ui", "select-pane", "-t", "deck:0.2")
+        d.type("\x1b1")
+        d.wait(lambda: active_in("main-split") == first, "Option+1 switching the right split pane")
+
+        # From another terminal, go switches the left pane and leaves the right one alone.
+        d.tmux("s", "set", "-w", "-t", second, "@label", "Two")
+        d.wait(lambda: "Two" in d.sidebar(), "the new name")
+        d.tmux("s", "select-window", "-t", "main:" + first)
+        self.assertEqual(d.cli("go", "Two").returncode, 0)
+        self.assertEqual((active_in("main"), active_in("main-split")), (second, first))
+        d.tmux("s", "set", "-w", "-u", "-t", second, "@label")
+        d.wait(lambda: "Two" not in d.sidebar(), "the old name")
+
+        # Reordering sessions with J/K keeps each grouped view on its own window.
+        d.tmux("ui", "select-pane", "-t", "deck:0.1")
+        d.type("\x1b2")
+        d.wait(lambda: active_in("main") == second, "Option+2 switching the left pane")
+        left_before, right_before = active_in("main"), active_in("main-split")
+        self.focus_sidebar()
+        d.type("K")
+        time.sleep(0.2)
+        self.assertEqual(active_in("main"), left_before)
+        self.assertEqual(active_in("main-split"), right_before)
+
+        def has_split():
+            return "main-split" in d.tmux("s", "list-sessions", "-F", "#{session_name}").splitlines()
+
+        # deckrail reload cleans up the layout and main-split while keeping both sessions running.
+        d.type("q")
+        self.assertEqual(d.exit_code(), 0)
+        self.assertEqual(d.cli("reload").returncode, 0)
+        self.assertFalse(has_split())
+        self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 2)
+
+        # Reopen: split is closed; widen again, open, and close with v without ending either session.
+        d.open()
+        d.wait(lambda: d.sidebar().count("api") == 2 and len(ui_panes()) == 2, "clean reopen after reload")
+        widen()
+        self.focus_sidebar()
+        d.type("v")
+        d.wait(lambda: len(ui_panes()) == 3, "reopened split pane")
+        self.focus_sidebar()
+        d.type("v")
+        d.wait(lambda: len(ui_panes()) == 2, "closed split pane")
+        self.assertFalse(has_split())
+        self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 2)
 
 
 if __name__ == "__main__":
