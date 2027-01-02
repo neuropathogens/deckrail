@@ -13,8 +13,8 @@ import time
 import unittest
 from unittest import mock
 
-from deckrail import claude, cli, restore, sidebar, terminals, tmux, wincurses, windows
-from deckrail.settings import Settings
+from deckrail import claude, cli, folders, restore, sidebar, terminals, tmux, wincurses, windows
+from deckrail.settings import PERMISSIONS, Settings
 
 
 class Text(unittest.TestCase):
@@ -45,6 +45,136 @@ class Text(unittest.TestCase):
 
     def test_fit_drops_control_characters(self):
         self.assertEqual(sidebar.fit("a\x1b[b\n", 4), "a[b ")
+
+
+class NewSessionOptions(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path = d.name + "/config.json"
+        self.deck = sidebar.Deck(mock.Mock(), Settings(self.path))
+        self.deck.open_window = mock.Mock()
+        env = mock.patch.dict(os.environ, DECKRAIL_CLAUDE="/bin/claude")
+        env.start()
+        self.addCleanup(env.stop)
+
+    def press(self, *keys):
+        """Press keys, then return the arguments Claude was started with, or None."""
+        self.deck.open_window.reset_mock()
+        for key in keys:
+            self.deck.key(key)
+        calls = self.deck.open_window.call_args_list
+        self.assertLessEqual(len(calls), 1)
+        return calls[0] if calls else None
+
+    def started(self, *args):
+        return mock.call(tmux.program("/bin/claude", *args), cwd=None)
+
+    def lines(self, height=24, width=30):
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (height, width)
+        with mock.patch.object(self.deck, "c", side_effect=lambda n: n << 8):
+            self.deck.draw()
+        return {c.args[0]: (c.args[2].strip(), c.args[3]) for c in self.deck.scr.addstr.call_args_list}
+
+    def test_enter_right_away_is_the_same_as_n(self):
+        for mode in PERMISSIONS:
+            self.deck.settings["permissions"] = mode
+            self.assertEqual(self.press("N", "\n"), self.press("n"), mode)
+            self.assertIsNone(self.deck.options)
+
+    def test_every_choice_passes_its_option(self):
+        modes = [["--permission-mode", mode] if mode else [] for mode, _, _ in PERMISSIONS.values()]
+        for m, model in enumerate(["", "opus", "sonnet", "haiku", "fable"]):
+            for p, mode in enumerate(modes):
+                keys = ["N"] + ["l"] * m + ["j"] + [" "] * p + ["\n"]
+                self.assertEqual(self.press(*keys), self.started(*(["--model", model] if model else []) + mode))
+
+    def test_default_permissions_override_the_saved_ones(self):
+        self.deck.settings["permissions"] = "never-ask"
+        self.assertEqual(self.press("N", "j", "l", "\n"), self.started())
+
+    def test_saved_settings_do_not_change(self):
+        self.deck.settings["permissions"] = "edits"
+        with open(self.path, encoding="utf-8") as f:
+            before = f.read()
+        self.assertEqual(self.press("N", "l", "k", "l", "l", "\n"),
+                         self.started("--model", "opus", "--permission-mode", "bypassPermissions"))
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(self.press("n"), self.started("--permission-mode", "acceptEdits"))
+        self.deck.key("N")  # and the last choices are forgotten
+        self.assertEqual(self.deck.options, {"model": "default", "permissions": "edits"})
+
+    def test_escape_starts_nothing(self):
+        for key in ("\x1b", "q"):
+            with mock.patch.object(tmux, "detach") as detach, mock.patch.object(self.deck, "to_main") as focus:
+                self.assertIsNone(self.press("N", "l", "j", "l", key))
+                detach.assert_not_called()
+                focus.assert_not_called()
+            self.assertIsNone(self.deck.options)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_other_keys_stay_on_the_screen(self):
+        self.assertIsNone(self.press("N", "1", "n", "x", "/", ","))
+        self.assertIsNotNone(self.deck.options)
+        self.assertFalse(self.deck.searching)
+        self.assertIsNone(self.deck.editing)
+        self.press("l", "?", "\x1b")  # help opens over it and comes back to it
+        self.assertEqual(self.deck.options["model"], "opus")
+        self.assertEqual(self.press("\x1bn"), self.started())  # Option+n is always a plain new session
+        self.assertIsNone(self.deck.options)
+
+    def test_never_ask_shows_the_same_warning_as_settings(self):
+        self.press("N", "j", "h")
+        here = next(v for v in self.lines().values() if "unchecked" in v[0])
+        self.press("\x1b")
+        self.deck.settings["permissions"] = "never-ask"
+        self.deck.key(",")
+        self.assertEqual(here, next(v for v in self.lines().values() if "unchecked" in v[0]))
+        self.assertEqual(here[1], 2 << 8)  # the alert color
+
+    def test_fits_a_narrow_and_short_sidebar(self):
+        self.press("N", "j", "h")
+        lines = self.lines(9, 24)
+        self.assertEqual([lines[y][0] for y in sorted(lines)],
+                         ["New session", "Model", "Claude's default", "Permissions", "‹ Never ask ›",
+                          "Runs anything, unch…", "↑↓ choose  ←→ change", "⏎ start  esc cancel"])
+
+    def test_clicking_a_row_changes_it(self):
+        self.press("N")
+        rows = {text: y for y, (text, _) in self.lines().items()}
+        click = (0, 0, rows["Permissions"], 0, sidebar.curses.BUTTON1_PRESSED)
+        with mock.patch.object(sidebar.curses, "getmouse", return_value=click, create=True):
+            self.assertIsNone(self.press(sidebar.curses.KEY_MOUSE))
+        self.assertEqual(self.press("\n"), self.started("--permission-mode", "acceptEdits"))
+
+class ITerm2Focus(unittest.TestCase):
+    def test_matching_session_is_focused(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run", return_value=mock.Mock(stdout="ok\n")) as call:
+            self.assertTrue(terminals.iterm2("/dev/ttys003"))
+        call.assert_called_once_with(
+            "osascript", "-e", terminals.ITERM2, "/dev/ttys003"
+        )
+        self.assertIn('if application "iTerm2" is not running', terminals.ITERM2)
+        self.assertIn('if tty of s is (item 1 of argv)', terminals.ITERM2)
+        self.assertIn('select t', terminals.ITERM2)
+        self.assertIn('select s', terminals.ITERM2)
+
+    def test_no_matching_session_or_app_not_running(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run", return_value=mock.Mock(stdout="no\n")):
+            self.assertFalse(terminals.iterm2("/dev/ttys003"))
+
+    def test_other_platform_never_calls_osascript(self):
+        with mock.patch.object(terminals.sys, "platform", "linux"), \
+             mock.patch.object(terminals, "run") as call:
+            self.assertFalse(terminals.iterm2("/dev/ttys003"))
+            call.assert_not_called()
+
+    def test_registered_in_terminal_adapters(self):
+        self.assertIn(terminals.iterm2, terminals.TERMINALS)
 
 
 class FolderCompletion(unittest.TestCase):
@@ -561,8 +691,11 @@ class Rows(unittest.TestCase):
         self.assertIn("u mark unread", "\n".join(lines))
         self.assertIn("c mark", "\n".join(lines))
         self.assertIn("d same", "\n".join(lines))
+        self.assertIn("N pick model", "\n".join(lines))
         self.assertIn("Alt+1-9 switch session" if tmux.WINDOWS else "⌥1-9 switch session", lines)
         self.assertIn("J/K move down/up", lines)
+        self.assertIn("Space select/toggle", lines)
+        self.assertIn("Esc clear / to session", lines)
         self.assertIn("Esc or , or q  back", lines)
         self.assertNotIn("…", "".join(lines))
         with mock.patch.object(self.deck, "to_main") as focus:
@@ -1278,6 +1411,141 @@ class Rows(unittest.TestCase):
         self.deck.change("branch", 1)
         self.assertTrue(self.deck.settings["branch"])
 
+    def test_space_selects_sessions_toggles_sections_and_skips_other_windows(self):
+        self.refresh([window("@1", 1, label="One")], [{"pid": 2, "tty": "ttys009", "cwd": "/tmp"}])
+        self.deck.cursor = "@1"
+        self.deck.key(" ")
+        self.assertEqual(self.deck.selected, {"@1"})
+        self.deck.key(" ")
+        self.assertEqual(self.deck.selected, set())
+
+        self.deck.cursor = "section:Sessions"
+        self.deck.key(" ")
+        self.assertIn("Sessions", self.deck.settings["collapsed"])
+        self.assertEqual(self.deck.selected, set())
+
+        other = next(r for r in self.deck.rows if not r["win"])
+        self.deck.cursor = other["key"]
+        self.deck.key(" ")
+        self.assertEqual(self.deck.selected, set())
+        self.assertEqual(self.deck.msg, "Only sessions opened here")
+
+    def test_esc_clears_selection_before_moving_to_session(self):
+        self.refresh([window("@1", 1, label="One"), window("@2", 2, label="Two")], [])
+        self.deck.selected = {"@1", "@2"}
+        with mock.patch.object(self.deck, "to_main") as to_main:
+            self.deck.key("\x1b")
+            to_main.assert_not_called()
+            self.assertEqual(self.deck.selected, set())
+            self.deck.key("\x1b")
+            to_main.assert_called_once()
+
+    def test_selected_rows_are_marked_without_color(self):
+        self.refresh([window("@1", 1, label="Alpha"), window("@2", 2, label="Beta")], [])
+        self.deck.selected = {"@1"}
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (24, 30)
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        drawn = {}
+        for call in self.deck.scr.addstr.call_args_list:
+            y, x, text = call.args[:3]
+            drawn.setdefault(y, []).append((x, text))
+        rows = ["".join(text for _, text in sorted(items)) for _, items in sorted(drawn.items())]
+        alpha_line = next(line for line in rows if "Alpha" in line)
+        beta_line = next(line for line in rows if "Beta" in line)
+        self.assertTrue(alpha_line.startswith("✓"))
+        self.assertFalse(beta_line.startswith("✓"))
+
+    def test_selected_session_that_disappears_drops_out(self):
+        self.refresh([window("@1", 1, label="One"), window("@2", 2, label="Two")], [])
+        self.deck.selected = {"@1", "@2"}
+        self.refresh([window("@1", 1, label="One")], [])
+        self.assertEqual(self.deck.selected, {"@1"})
+
+    def test_star_and_move_act_on_all_selected(self):
+        self.refresh([window("@1", 1, label="One"), window("@2", 2, star="1", label="Two")], [])
+        self.deck.selected = {"@1", "@2"}
+        self.deck.cursor = "section:Sessions"
+        with mock.patch.object(tmux, "sessions") as tm:
+            self.deck.key("*")
+        self.assertEqual(tm.call_args_list, [
+            mock.call("set", tmux.SCOPE, "-t", "@2", "@star", "1"),
+            mock.call("set", tmux.SCOPE, "-t", "@1", "@star", "1"),
+        ])
+
+        self.refresh([window("@1", 1, star="1", label="One"), window("@2", 2, star="1", label="Two")], [])
+        with mock.patch.object(tmux, "sessions") as tm:
+            self.deck.key("*")
+        self.assertEqual(tm.call_args_list, [
+            mock.call("set", tmux.SCOPE + "u", "-t", "@1", "@star"),
+            mock.call("set", tmux.SCOPE + "u", "-t", "@2", "@star"),
+        ])
+
+        with mock.patch.object(self.deck, "ask", return_value="Work") as ask, \
+             mock.patch.object(tmux, "sessions") as tm:
+            self.deck.key("m")
+        ask.assert_called_once()
+        self.assertEqual(tm.call_args_list, [
+            mock.call("set", tmux.SCOPE, "-t", "@1", "@section", "Work"),
+            mock.call("set", tmux.SCOPE + "u", "-t", "@1", "@star"),
+            mock.call("set", tmux.SCOPE, "-t", "@2", "@section", "Work"),
+            mock.call("set", tmux.SCOPE + "u", "-t", "@2", "@star"),
+        ])
+
+    def test_close_several_with_one_answer(self):
+        self.refresh([window("@1", 1, label="One"), window("@2", 2, label="Two"),
+                      window("@3", 3, label="Three")], [{"pid": 1, "status": "busy"}])
+        self.deck.selected = {"@1", "@2"}
+        self.deck.remembered = {
+            "@1": ("s1", {"cwd": "/a", "name": "One"}),
+            "@2": ("s2", {"cwd": "/b", "name": "Two"}),
+            "@3": ("s3", {"cwd": "/c", "name": "Three"}),
+        }
+        with mock.patch.object(self.deck, "ask", return_value="y") as ask, \
+             mock.patch.object(tmux, "sessions", return_value=mock.Mock(returncode=0)) as tm, \
+             mock.patch.object(sidebar.restore, "save") as save:
+            self.deck.key("x")
+        ask.assert_called_once()
+        prompt = ask.call_args.args[0]
+        self.assertIn("2", prompt)
+        self.assertIn("1 working", prompt)
+        self.assertEqual(tm.call_args_list, [
+            mock.call("kill-window", "-t", "@1"),
+            mock.call("kill-window", "-t", "@2"),
+        ])
+        self.assertEqual(self.deck.selected, set())
+        self.assertEqual(list(self.deck.remembered), ["@3"])
+        save.assert_called_once_with({"s3": {"cwd": "/c", "name": "Three"}})
+
+    def test_close_several_answering_no(self):
+        self.refresh([window("@1", 1, label="One"), window("@2", 2, label="Two")], [])
+        self.deck.selected = {"@1", "@2"}
+        self.deck.remembered = {"@1": ("s1", {"cwd": "/a", "name": "One"})}
+        with mock.patch.object(self.deck, "ask", return_value="n") as ask, \
+             mock.patch.object(tmux, "sessions") as tm:
+            self.deck.key("x")
+        ask.assert_called_once()
+        tm.assert_not_called()
+        self.assertEqual(self.deck.selected, {"@1", "@2"})
+        self.assertIn("@1", self.deck.remembered)
+
+    def test_close_several_when_one_fails(self):
+        self.refresh([window("@1", 1, label="One"), window("@2", 2, label="Two")], [])
+        self.deck.selected = {"@1", "@2"}
+        self.deck.remembered = {
+            "@1": ("s1", {"cwd": "/a", "name": "One"}),
+            "@2": ("s2", {"cwd": "/b", "name": "Two"}),
+        }
+        with mock.patch.object(self.deck, "ask", return_value="y"), \
+             mock.patch.object(tmux, "sessions", side_effect=[mock.Mock(returncode=0), mock.Mock(returncode=1)]), \
+             mock.patch.object(sidebar.restore, "save") as save:
+            self.deck.key("x")
+        self.assertEqual(self.deck.selected, {"@2"})
+        self.assertEqual(list(self.deck.remembered), ["@2"])
+        save.assert_called_once_with({"s2": {"cwd": "/b", "name": "Two"}})
+        self.assertEqual(self.deck.msg, "Couldn't close 1 session")
+
 
 class Notifications(unittest.TestCase):
     def test_session_name_is_data_on_both_platforms(self):
@@ -1930,6 +2198,91 @@ class RestoreTests(unittest.TestCase):
             deck.key("x")
         self.assertEqual(restore.load(), {})
 
+
+class RecentFolders(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = directory.name
+        self.settings_path = os.path.join(self.root, "config", "config.json")
+        self.dirs = []
+        for name in ("alpha", "beta", "gamma"):
+            path = os.path.join(self.root, name)
+            os.mkdir(path)
+            self.dirs.append(path)
+
+    def test_order_dedup_limit_and_privacy(self):
+        self.assertEqual(folders.load(self.settings_path), [])
+        for path in self.dirs:
+            folders.record(path, self.settings_path)
+        self.assertEqual(folders.load(self.settings_path), list(reversed(self.dirs)))
+        if os.name != "nt":
+            self.assertEqual(os.stat(folders.path(self.settings_path)).st_mode & 0o777, 0o600)
+
+        # Using an earlier folder again moves it to the front without duplicating it.
+        folders.record(self.dirs[0], self.settings_path)
+        self.assertEqual(folders.load(self.settings_path), [self.dirs[0], self.dirs[2], self.dirs[1]])
+
+        # Only the most recent LIMIT (15) folders are kept.
+        extra = []
+        for i in range(18):
+            path = os.path.join(self.root, f"proj-{i:02d}")
+            os.mkdir(path)
+            extra.append(path)
+            folders.record(path, self.settings_path)
+        loaded = folders.load(self.settings_path)
+        self.assertEqual(len(loaded), folders.LIMIT)
+        self.assertEqual(loaded, list(reversed(extra))[:folders.LIMIT])
+
+    def test_deleted_and_damaged_file(self):
+        for path in self.dirs:
+            folders.record(path, self.settings_path)
+        os.rmdir(self.dirs[1])
+        self.assertEqual(folders.load(self.settings_path), [self.dirs[2], self.dirs[0]])
+
+        with open(folders.path(self.settings_path), "w", encoding="utf-8") as f:
+            f.write("{damaged")
+        self.assertEqual(folders.load(self.settings_path), [])
+
+        with open(folders.path(self.settings_path), "w", encoding="utf-8") as f:
+            json.dump({"not": "a list"}, f)
+        self.assertEqual(folders.load(self.settings_path), [])
+
+    def test_pick_recent_folder_narrow_and_type_new_path(self):
+        for path in self.dirs:
+            folders.record(path, self.settings_path)
+        deck = sidebar.Deck(mock.Mock(), Settings(self.settings_path))
+        deck.scr.getmaxyx.return_value = (20, 80)
+
+        # Arrow down to second most recent (beta) and press Enter.
+        deck.scr.get_wch.side_effect = [sidebar.curses.KEY_DOWN, "\n"]
+        with mock.patch.object(deck, "open_window") as open_window, \
+             mock.patch.dict(os.environ, {"DECKRAIL_CLAUDE": "/bin/claude"}):
+            deck.key("f")
+        self.assertEqual(open_window.call_args.kwargs["cwd"], self.dirs[1])
+
+        # Type to narrow the list, then arrow down and Enter to pick the match.
+        deck.scr.get_wch.side_effect = [*list("gam"), sidebar.curses.KEY_DOWN, "\n"]
+        with mock.patch.object(deck, "open_window") as open_window, \
+             mock.patch.dict(os.environ, {"DECKRAIL_CLAUDE": "/bin/claude"}):
+            deck.key("f")
+        self.assertEqual(open_window.call_args.kwargs["cwd"], self.dirs[2])
+
+        # Typing a new path (even with existing recent folders) opens the typed path.
+        fresh = os.path.join(self.root, "fresh")
+        os.mkdir(fresh)
+        deck.scr.get_wch.side_effect = ["\x7f", "\x7f", *list(fresh), "\n"]
+        with mock.patch.object(deck, "open_window") as open_window, \
+             mock.patch.dict(os.environ, {"DECKRAIL_CLAUDE": "/bin/claude"}):
+            deck.key("f")
+        self.assertEqual(open_window.call_args.kwargs["cwd"], fresh)
+        self.assertEqual(folders.load(self.settings_path)[0], fresh)
+
+        # Esc cancels without opening anything.
+        deck.scr.get_wch.side_effect = ["\x1b", sidebar.curses.error("no input")]
+        with mock.patch.object(deck, "open_window") as open_window:
+            deck.key("f")
+        open_window.assert_not_called()
 
 
 if __name__ == "__main__":

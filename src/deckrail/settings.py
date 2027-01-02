@@ -10,6 +10,8 @@ PERMISSIONS = {
     "auto": ("auto", "Auto", "Claude checks risky steps"),
     "never-ask": ("bypassPermissions", "Never ask", "Runs anything, unchecked"),
 }
+# Claude Code's --model for one new session. "default" passes nothing here too.
+MODELS = {"default": "Claude's default", "opus": "Opus", "sonnet": "Sonnet", "haiku": "Haiku", "fable": "Fable"}
 WIDTHS = [24, 26, 28, 30, 32, 36, 40, 48]
 
 # 256-color numbers; -1 keeps the terminal's own color.
@@ -99,6 +101,7 @@ class Settings:
     def theme(self):
         return self.themes().get(self["theme"], THEMES["default"])
 
-    def claude_args(self):
-        mode = PERMISSIONS[self["permissions"]][0]
-        return ["--permission-mode", mode] if mode else []
+    def claude_args(self, model="default", permissions=None):
+        """Options for one session. Without permissions, the saved ones are used."""
+        mode = PERMISSIONS[permissions or self["permissions"]][0]
+        return (["--model", model] if model != "default" else []) + (["--permission-mode", mode] if mode else [])

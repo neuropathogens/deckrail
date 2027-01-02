@@ -35,9 +35,9 @@ def executable():
             or os.path.expanduser("~/.local/bin/claude" + (".exe" if WINDOWS else "")))
 
 
-def command(settings, *args):
-    """The tmux arguments that start a session."""
-    return program(executable(), *settings.claude_args(), *args)
+def command(settings, *args, **options):
+    """The tmux arguments that start a session. The options (model, permissions) are for this session only."""
+    return program(executable(), *settings.claude_args(**options), *args)
 
 
 def config_dir():

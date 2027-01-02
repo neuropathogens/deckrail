@@ -280,6 +280,33 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: "Shells can't be branched" in d.sidebar(), "the message")
         self.assertEqual(len(windows()), 3)
 
+    def test_choosing_options_for_one_session(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+
+        def count():
+            return len(d.tmux("s", "list-windows", "-t", "main").splitlines())
+
+        self.focus_sidebar()
+        d.type("N")
+        d.wait(lambda: "esc cancel" in d.sidebar(), "the new session screen")
+        d.type("l\x1b")
+        d.wait(lambda: "esc cancel" not in d.sidebar(), "the session list")
+        self.assertEqual(count(), 1)
+
+        d.type("Nljh")                       # model: default -> opus, permissions: default -> never ask
+        d.wait(lambda: "‹ Never ask ›" in d.sidebar() and "unchecked" in d.sidebar(), "the warning")
+        d.type("\n")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+        self.assertIn("args=[--model opus --permission-mode bypassPermissions]",
+                      d.tmux("s", "capture-pane", "-p", "-J", "-t", "main"))
+
+        self.focus_sidebar()
+        self.assertNotIn("never-ask", d.sidebar())
+        d.type("n")
+        d.wait(lambda: d.sidebar().count("○ api") == 3, "a third session")
+        self.assertIn("args=[]", d.tmux("s", "capture-pane", "-p", "-J", "-t", "main"))
+
     def focus_sidebar(self):
         def focused():
             return self.d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_active}").strip() == "1"

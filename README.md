@@ -74,7 +74,8 @@ In the sidebar:
 | Key | Action |
 |---|---|
 | `↑` `↓` `Enter` | choose and open |
-| `n` / `f` | new session here / in another folder |
+| `n` / `f` | new session here / in another folder (pick a recent folder with `↑` `↓`, or type a path with `Tab`) |
+| `N` | new session with a model and permissions you choose, just for that one |
 | `d` | new session in the selected session's folder |
 | `b` | branch: open a copy of the selected conversation, leaving the original running |
 | `r` | resume an earlier session |
@@ -86,13 +87,14 @@ In the sidebar:
 | `*` | star, which moves it to the top |
 | `m` | move to a section you name |
 | `J` `K` | move the session or section down / up |
-| `Enter` on a section | collapse or expand it |
+| `Space` | select or unselect a session (`x`, `*` and `m` act on all selected; `Esc` clears) |
+| `Enter` or `Space` on a section | collapse or expand it |
 | `,` | settings (including Git branch display) |
 | `/` | filter by name, folder (`~` for home) or visible Git branch; Enter prefers a name match, ↑/↓ choose, Esc clears |
 | `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |
 | `q` | quit; sessions keep running |
 
-After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json. Running sessions are skipped. Running `deckrail stop` clears the list.
+After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json. Running sessions are skipped. Running `deckrail stop` clears the list. Recent folders for `f` are saved privately in folders.json beside config.json.
 
 You can also click a row, section or setting. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
 
@@ -112,6 +114,8 @@ Press `,` to change the name at the top, theme, width, key hints, Git branch dis
 | Accept edits | file edits don't ask |
 | Auto | Claude Code approves safe steps itself and stops risky ones |
 | Never ask | every permission check is skipped. Claude can run any command, including destructive ones |
+
+To choose for one session only, press `N`. It starts from your settings, so `N` then `Enter` is the same as `n`, and your settings stay as they are. You can also choose the model there. `Esc` starts nothing.
 
 Settings are saved in `~/.config/deckrail/config.json`. You can add your own themes there, using [256-color numbers](https://en.wikipedia.org/wiki/ANSI_escape_code#8-bit) (`-1` keeps your terminal's color), then run `deckrail reload`:
 
@@ -145,13 +149,13 @@ deckrail runs two private tmux servers: one owns your sessions, the other draws 
 
 Status comes from the files Claude Code keeps in `~/.claude/sessions`. deckrail only reads them, and sends nothing over the network. That format is undocumented, so a Claude Code update could break the status marks. If that happens, please open an issue.
 
-In **Other windows**, Enter focuses a session in macOS Terminal, Ghostty, Konsole, or kitty.
-
-Ghostty support on macOS requires Ghostty 1.4.0 or newer for TTY-based
-terminal matching through AppleScript. macOS may request Automation permission.
+In **Other windows**, Enter focuses a session in macOS Terminal, iTerm2, Ghostty, Konsole, or kitty.
 Konsole tab selection needs `busctl`. Raising the Konsole window also needs
 X11 and `xdotool`. On Wayland, deckrail can select the tab and asks you to
 switch to the window.
+
+Ghostty support on macOS requires Ghostty 1.4.0 or newer for TTY-based
+terminal matching through AppleScript. macOS may request Automation permission.
 
 On Linux, set `allow_remote_control socket-only` in `kitty.conf` and start
 kitty with a private socket (for example,
@@ -165,6 +169,12 @@ skips kitty. It matches sessions by the shell process's tty under `/proc`.
 On Unix, sessions inside an already-running tmux server can also be selected if that server has an attached client in a supported terminal. Deckrail looks in tmux's normal socket directory (including named sockets) and at the inherited tmux socket; it never starts another server or attaches to a detached session.
 
 [Adding your terminal](CONTRIBUTING.md#adding-a-terminal) is a good first contribution.
+
+## Contributors
+
+Much of deckrail was built by [20 people](https://github.com/neuropathogens/deckrail/graphs/contributors) who picked a feature and sent it in: restoring sessions after a restart, search, branching a conversation, Windows notifications, iTerm2, kitty and Konsole support, and more. [Pick one yourself](https://github.com/neuropathogens/deckrail/issues/16). First-time contributors are welcome.
+
+If deckrail is useful to you, a star helps other people find it.
 
 ## License
 
