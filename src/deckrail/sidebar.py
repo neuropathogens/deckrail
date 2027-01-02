@@ -41,7 +41,7 @@ HELP = [
     ("Sidebar", [
         "↑/k ↓/j select  w next", "Enter open  b copy", "Space select/toggle",
         "1-9 switch  r resume", "n new  d same  f pick", "N pick model  s shell",
-        "e rename   x close", "* star  u mark unread", "m section  c mark",
+        "e name x close t note", "* star  u mark unread", "m section  c mark",
         "J/K move down/up", "Esc clear / to session", ", settings   / search",
         "q quit (keep sessions)",
     ]),
@@ -251,7 +251,7 @@ class Deck:
             row = dict(
                 key=w["win"], win=w["win"], kind=w["kind"], star=w["star"], custom=w["custom"],
                 section=STARRED if w["star"] else w["custom"] or ("Shells" if w["kind"] == "shell" else "Sessions"),
-                name=w["name"], mark=w["mark"],
+                name=w["name"], mark=w["mark"], note=w["note"],
                 status="exited" if w["dead"] else (s or {}).get("status", ""), active=w["active"],
                 cwd=(s or {}).get("cwd"), sid=(s or {}).get("sessionId"))
             win = w["win"]
@@ -259,7 +259,10 @@ class Deck:
                 if s and s.get("sessionId") and s.get("cwd"):
                     snapshot[win] = (s["sessionId"], {"cwd": s["cwd"], "name": w["name"]})
                 elif win in self.remembered:
-                    snapshot[win] = self.remembered[win]
+                    key, item = self.remembered[win]
+                    snapshot[win] = (key, {"cwd": item["cwd"], "name": item["name"]})
+                if win in snapshot and w["note"]:
+                    snapshot[win][1]["note"] = w["note"]
             if self.settings["branch"] and s:
                 row["branch"] = self.git_branch(s.get("cwd"))
             rows.append(row)
@@ -891,15 +894,19 @@ class Deck:
                 self.close_sessions(targets)
         elif r and "header" in r and c == "e":
             self.rename_section(r["header"])
-        elif r and "header" in r and isinstance(c, str) and c in "x*mdcb":
+        elif r and "header" in r and isinstance(c, str) and c in "x*mdcbt":
             self.say("Choose a session first")
-        elif c in ("*", "m", "c") and r:
+        elif c in ("*", "m", "c", "t") and r:
             if not r["win"]:
                 return self.say("Only sessions opened here")
             if c == "*":
                 self.star(r)
             elif c == "m":
                 self.move_to_section(r)
+            elif c == "t":
+                note = self.ask("Note (blank = none)", r["note"])
+                if note is not None:
+                    self.option(r, "@note", note.strip().encode("utf-8").hex())
             else:
                 self.set_mark(r)
         elif c in ("\n", "\r", curses.KEY_ENTER) and r:
@@ -1056,6 +1063,8 @@ class Deck:
                                     detail = ("…" if start else "") + value[start:]
                                 break
                     lines.append(({"branch_line": True, "session": r}, label + detail))
+                if r.get("note"):
+                    lines.append(({"branch_line": True, "session": r}, "  " + r["note"]))
                 if r.get("branch") and not (match and match[0] == "branch"):
                     lines.append(({"branch_line": True, "session": r}, "  " + r["branch"]))
             last = n + 1 == len(self.nav) or "header" in self.nav[n + 1]

@@ -498,8 +498,8 @@ class Sessions(unittest.TestCase):
                 self.assertEqual(claude.Processes().tty({"pid": 1}), want)
 
 
-def window(win, pid, active="0", dead="0", kind="claude", job="", star="", section="", mark="", label=""):
-    return sidebar.SEP.join([win, active, str(pid), dead, kind, job, star, section, mark, label])
+def window(win, pid, active="0", dead="0", kind="claude", job="", star="", section="", mark="", label="", note=""):
+    return sidebar.SEP.join([win, active, str(pid), dead, kind, job, star, section, mark, note.encode().hex(), label])
 
 
 class Rows(unittest.TestCase):
@@ -1163,6 +1163,33 @@ class Rows(unittest.TestCase):
             self.deck.key("d")
             new.assert_not_called()
         self.assertEqual(self.deck.msg, "Choose a session first")
+
+    def test_session_note(self):
+        text = "check |#| 'quotes' # ☕"
+        for before, after in [("", text), (text, "changed"), (text, ""), (text, None)]:
+            self.refresh([window("@1", 1, active="1", label="api", note=before)], [])
+            self.deck.cursor = "@1"
+            self.assertEqual(self.deck.rows[0]["name"], "api")
+            with mock.patch.object(self.deck, "ask", return_value=after) as ask, mock.patch.object(tmux, "sessions") as tm:
+                self.deck.key("t")
+            ask.assert_called_once_with("Note (blank = none)", before)
+            if after is None:
+                tm.assert_not_called()
+            elif after:
+                tm.assert_called_once_with("set", tmux.SCOPE, "-t", "@1", "@note", after.encode().hex())
+            else:
+                tm.assert_called_once_with("set", tmux.SCOPE + "u", "-t", "@1", "@note")
+
+    def test_long_note_is_clipped_and_saved_in_full(self):
+        note = "test " * 100
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (24, 30)
+        with mock.patch.object(restore, "save") as save:
+            self.refresh([window("@1", 1, note=note)], [{"pid": 1, "sessionId": "abc", "cwd": "/project"}])
+            self.assertEqual(save.call_args.args[0]["abc"]["note"], note)
+        with mock.patch.object(self.deck, "put") as put, mock.patch.object(self.deck, "c", return_value=1):
+            self.deck.draw()
+        self.assertIn(sidebar.fit("  " + note, 29), [call.args[2] for call in put.call_args_list])
 
     def test_c_sets_emoji_and_color_and_clears_mark(self):
         self.refresh([window("@1", 1, active="1", label="api")], [])
@@ -2115,6 +2142,16 @@ class RestoreTests(unittest.TestCase):
         patch = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.cwd})
         patch.start()
         self.addCleanup(patch.stop)
+
+    @mock.patch("deckrail.restore.claude.live_sessions", return_value={})
+    @mock.patch("deckrail.restore.tmux")
+    def test_restore_note(self, server, live):
+        note = "todo |#| 'coffee'"
+        restore.save({"abc": dict(self.item, note=note)})
+        server.sessions.side_effect = [mock.Mock(returncode=i) for i in (1, 0, 0, 0)]
+        with mock.patch("builtins.input", return_value="y"), mock.patch.object(claude, "command", return_value=["fake"]):
+            restore.offer()
+        server.sessions.assert_called_with("set", server.SCOPE, "-t", "main:", "@note", note.encode().hex())
 
     def test_private_atomic_snapshot(self):
         self.assertTrue(restore.save({"abc": self.item}))
