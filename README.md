@@ -102,6 +102,8 @@ In the sidebar:
 
 After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json, with each session's note, star, section and mark. A resumed session gets these back, and the name you gave it with `e`. Running sessions are skipped. Running `deckrail stop` clears the list. Recent folders for `f` are saved privately in folders.json beside config.json.
 
+You can also click a row, section or setting. Drag a session onto another one to put it there, or onto a section's name to move it into that section; dragging a selected session to another section takes every selected one. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
+
 ### Saved starting points
 
 Press `P` in the sidebar to open saved starting points. Each starting point
@@ -118,9 +120,6 @@ Folders are stored as absolute paths so starting points work regardless of
 where deckrail was launched. If a folder no longer exists, deckrail reports
 the error without starting a session. Starting points using **Never ask**
 permissions are clearly marked.
-
-
-You can also click a row, section or setting. Drag a session onto another one to put it there, or onto a section's name to move it into that section; dragging a selected session to another section takes every selected one. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
 
 ## Make it yours
 

@@ -218,6 +218,59 @@ class StartingPoints(unittest.TestCase):
         self.assertEqual(settings["starting_points"], [])
         self.assertIn("starting_points", settings.warning)
 
+    def test_broken_entry_preserved_on_save_rename_delete(self):
+        self.save("Work")
+        good = self.deck.settings["starting_points"][0]
+        broken = {"name": "Broken", "model": "unknown"}
+
+        self.deck.settings["starting_points"] = [broken, good]
+        self.deck.settings = Settings(self.path)
+
+        self.assertEqual(
+            self.deck.starting_point_matches(),
+            [(1, good)]
+        )
+
+        self.assertTrue(self.save("Personal"))
+
+        with open(self.path, encoding="utf-8") as f:
+            items = json.load(f)["starting_points"]
+
+        self.assertEqual(items[0], broken)
+        self.assertEqual(items[1], good)
+        self.assertEqual(items[2]["name"], "Personal")
+
+        self.assertTrue(self.deck.rename_starting_point(1, "Renamed"))
+        self.assertTrue(self.deck.delete_starting_point(2))
+
+        with open(self.path, encoding="utf-8") as f:
+            items = json.load(f)["starting_points"]
+
+        self.assertEqual(items[0], broken)
+        self.assertEqual(items[1]["name"], "Renamed")
+        self.assertEqual(len(items), 2)
+
+    def test_global_new_shortcut_closes_starting_points(self):
+        self.deck.key("P")
+        self.deck.key("\x1bn")
+        self.assertFalse(self.deck.preset_open)
+        self.deck.new.assert_called_once()
+
+    def test_global_shortcut_cancels_preset_options(self):
+        self.deck.ask = mock.Mock(return_value="Project")
+        self.deck.pick_folder = mock.Mock(return_value=self.folder)
+        self.deck.key("P")
+        self.deck.key("\n")
+        self.assertIsNotNone(self.deck.options)
+
+        self.deck.key("\x1bn")
+
+        self.assertFalse(self.deck.preset_open)
+        self.assertIsNone(self.deck.options)
+        self.assertIsNone(self.deck.preset_draft)
+        self.assertEqual(self.deck.settings["starting_points"], [])
+        self.deck.new.assert_called_once()
+
     def test_filter_case_insensitive(self):
         self.save("Backend")
         self.save("Frontend")
@@ -1263,7 +1316,7 @@ class Rows(unittest.TestCase):
         self.assertIn("d same", "\n".join(lines))
         self.assertIn("N pick model", "\n".join(lines))
         self.assertIn("Alt+1-9 switch session" if tmux.WINDOWS else "⌥1-9 switch session", lines)
-        self.assertIn("J/K move down/up", lines)
+        self.assertIn("J/K move  P saved", lines)
         self.assertIn("Space select/toggle", lines)
         self.assertIn("Esc clear / to session", lines)
         self.assertIn("Esc or , or q  back", lines)

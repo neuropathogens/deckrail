@@ -1,3 +1,4 @@
+from deckrail.settings import valid_starting_point
 """The sidebar: a Slack-style list of Claude Code sessions."""
 import html
 import locale
@@ -55,9 +56,9 @@ HELP = [
     ("Anywhere", shortcut_rows(SHORTCUT_HELP, DEFAULT_KEYS)),
     ("Sidebar", [
         "↑/k ↓/j select  w next", "Enter open  1-9 switch", "Space select/toggle",
-        "b copy c mark r resume", "n new d same f pick", "N pick model P saved",
+        "b copy c mark r resume", "n new d same f pick", "N pick model  s shell",
         "e name x close t note", "* star  u mark unread", "m section  i bring in",
-        "J/K move down/up", "Esc clear / to session", ", settings   / search",
+        "J/K move  P saved", "Esc clear / to session", ", settings   / search",
         "q quit  S save v split",
     ]),
     ("Settings", [
@@ -276,12 +277,12 @@ class Deck:
         self.keys = shortcuts(self.settings["shortcuts"])[0]  # bound when the layout started
         self.editing = None     # row number on the settings screen, or None
         self.options = None     # choices on the new session screen, or None
-        self.option_row = 0
+        self.option_row = 0     # row number on that screen
         self.preset_open = False
         self.preset_query = ""
         self.preset_row = 0
         self.preset_top = 0
-        self.preset_draft = None     # row number on that screen
+        self.preset_draft = None
         self.help_top = None    # first visible help row, or None when closed
         self.rows = []          # every session, in display order
         self.nav = []           # what the cursor moves over: section headers and visible rows
@@ -1157,7 +1158,7 @@ class Deck:
             elif self.start_starting_point(index):
                 self.preset_open = False
         elif c == "\t" and index is not None:
-            item = self.settings["starting_points"][index]
+            item = self.raw_starting_points()[index]
             name = self.ask("Rename starting point", item["name"])
             if name and self.rename_starting_point(index, name):
                 self.preset_query = ""
@@ -1218,11 +1219,16 @@ class Deck:
         self.put(h - 2, 0, self.fit(" Enter open  Tab rename", w - 1), self.c(1))
         self.put(h - 1, 0, self.fit(" Ctrl+D delete  Esc back", w - 1), self.c(1))
 
+    def raw_starting_points(self):
+        items = self.settings.values.get("starting_points", [])
+        return items if isinstance(items, list) else []
+
     def starting_point_matches(self, query=""):
         return [
             (i, item)
-            for i, item in enumerate(self.settings["starting_points"])
-            if query.casefold() in item["name"].casefold()
+            for i, item in enumerate(self.raw_starting_points())
+            if valid_starting_point(item)
+            and query.casefold() in item["name"].casefold()
         ]
 
     def save_starting_point(self, name, folder, model, permissions):
@@ -1239,8 +1245,9 @@ class Deck:
         if model not in MODELS or permissions not in PERMISSIONS:
             self.say("Invalid session options")
             return False
-        items = list(self.settings["starting_points"])
-        if any(item["name"].casefold() == name.casefold() for item in items):
+        items = list(self.raw_starting_points())
+        if any(valid_starting_point(item) and item["name"].casefold() == name.casefold()
+               for item in items):
             self.say("Name already exists")
             return False
         items.append(dict(name=name, folder=folder, model=model,
@@ -1250,8 +1257,8 @@ class Deck:
         return True
 
     def start_starting_point(self, index):
-        items = self.settings["starting_points"]
-        if not 0 <= index < len(items):
+        items = self.raw_starting_points()
+        if not 0 <= index < len(items) or not valid_starting_point(items[index]):
             return False
         item = items[index]
         if not os.path.isdir(item["folder"]):
@@ -1262,11 +1269,12 @@ class Deck:
         return True
 
     def rename_starting_point(self, index, name):
-        items = list(self.settings["starting_points"])
+        items = list(self.raw_starting_points())
         name = name.strip()
-        if not name or not 0 <= index < len(items):
+        if not name or not 0 <= index < len(items) or not valid_starting_point(items[index]):
             return False
-        if any(i != index and item["name"].casefold() == name.casefold()
+        if any(i != index and valid_starting_point(item)
+               and item["name"].casefold() == name.casefold()
                for i, item in enumerate(items)):
             self.say("Name already exists")
             return False
@@ -1276,8 +1284,8 @@ class Deck:
         return True
 
     def delete_starting_point(self, index):
-        items = list(self.settings["starting_points"])
-        if not 0 <= index < len(items):
+        items = list(self.raw_starting_points())
+        if not 0 <= index < len(items) or not valid_starting_point(items[index]):
             return False
         del items[index]
         self.settings["starting_points"] = items
@@ -1319,12 +1327,15 @@ class Deck:
         elif c == "?" and not self.searching and not self.preset_open:
             self.help_top = 0
             return
-        if self.preset_open and self.options is None:
-            return self.starting_points_key(c)
-        if self.preset_open and self.options is not None:
-            if target is None:
+        if self.preset_open:
+            if target is not None:
+                self.preset_open = False
+                self.preset_draft = None
+                self.options = None
+            elif self.options is None:
+                return self.starting_points_key(c)
+            else:
                 return self.options_key(c)
-            return
         if self.searching and c != curses.KEY_MOUSE and target != "/":
             if target is not None:
                 return
