@@ -15,6 +15,7 @@ WINDOWS = sys.platform == "win32"
 if not WINDOWS:
     import fcntl
     import pty
+    import signal
     import termios
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
@@ -81,6 +82,7 @@ class Driver:
             what, "" if WINDOWS else self.proc.poll(), self.output[-1500 if WINDOWS else -300:], self.sidebar(), extra))
 
     def close(self):
+        self.tmux("other", "kill-server")
         self.tmux("ui", "kill-server")
         self.tmux("s", "kill-server")
         self.proc.wait(10)
@@ -146,7 +148,7 @@ class WindowsDriver(Driver):
         return int(code())
 
     def close(self):
-        for layer in ("outer", "ui", "s"):
+        for layer in ("other", "outer", "ui", "s"):
             self.tmux(layer, "kill-server")
         shutil.rmtree(self.home, ignore_errors=True)
 
@@ -167,12 +169,15 @@ class EndToEnd(unittest.TestCase):
         with open(session, "w") as f:
             json.dump(info, f)
         saved = os.path.join(d.home, ".config", "deckrail", "sessions.json")
+        given = {"star": "1", "section": "My work", "mark": "blue", "label": "backend"}
+        for name, value in given.items():
+            d.tmux("s", "set", "-w", "-t", "main:", "@" + name, value)
 
         def snapshot_updated():
             # The first refresh may have saved the original fake session ID.
             try:
                 with open(saved) as f:
-                    return json.load(f) == {"old-id": {"cwd": d.project, "name": "api"}}
+                    return json.load(f) == {"old-id": dict(given, cwd=d.project, name="backend", star=True)}
             except FileNotFoundError:
                 return False
 
@@ -186,10 +191,12 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: not d.tmux("ui", "list-sessions") and not d.tmux("s", "list-sessions"),
                "both servers to stop")
         d.open()
-        d.wait(lambda: b"Resume 'api' (old-id)" in d.output, "restore question")
+        d.wait(lambda: b"Resume 'backend' (old-id)" in d.output, "restore question")
         self.assertFalse(d.tmux("s", "list-windows"))
         d.type("y\n")
         d.wait(lambda: "--resume old-id" in d.tmux("s", "capture-pane", "-p"), "resume argument")
+        for name, value in given.items():
+            d.wait(lambda: d.tmux("s", "display", "-p", "-t", "main:", "#{@%s}" % name).strip() == value, name)
 
     def test_a_working_day(self):
         d = self.d
@@ -280,6 +287,77 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: "Shells can't be branched" in d.sidebar(), "the message")
         self.assertEqual(len(windows()), 3)
 
+    def test_bringing_in_a_session_from_another_window(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        folder = os.path.join(d.home, "web")
+        os.mkdir(folder)
+        fake = os.path.join(d.home, "fake_claude.cmd") if WINDOWS else os.path.join(TESTS, "fake-claude")
+        # Any other terminal window: here, a tmux server that isn't deckrail's.
+        d.tmux("other", "new-session", "-d", "-s", "other", "-c", folder, *(["--", fake] if WINDOWS else [fake]))
+
+        def outside():
+            for path in glob.glob(os.path.join(glob.escape(d.home), ".claude", "sessions", "*.json")):
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        s = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                if s["name"] == "web":
+                    return s
+
+        d.wait(lambda: "Other windows" in d.sidebar() and "○ web" in d.sidebar(), "the session in the other window")
+        sid = outside()["sessionId"]
+        saved = os.path.join(d.home, ".claude", "projects", "web")
+        os.makedirs(saved)
+        with open(os.path.join(saved, sid + ".jsonl"), "w"):
+            pass
+
+        def windows():
+            return d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}").split()
+
+        def other():
+            return "args=" in d.tmux("other", "capture-pane", "-p", "-t", "other")
+
+        d.tmux("other", "send-keys", "-t", "other", "busy", "Enter")
+        d.wait(lambda: outside()["status"] == "busy", "it to work")
+        self.focus_sidebar()
+        d.type("jj")                         # past the section's name
+        d.type("i")
+        d.wait(lambda: "It's still working" in d.sidebar(), "the reason")
+        self.assertEqual((len(windows()), other()), (1, True))
+
+        d.tmux("other", "send-keys", "-t", "other", "idle", "Enter")
+        d.wait(lambda: "○ web" in d.sidebar() or "● web" in d.sidebar(), "it to be idle")
+        d.type("i")
+        if WINDOWS:
+            d.wait(lambda: "Esc cancels" in d.sidebar(), "the request to close it")
+            d.type("\x1b")
+            d.wait(lambda: "Cancelled" in d.sidebar(), "the cancelled wait")
+            d.type("i")
+            d.wait(lambda: "Esc cancels" in d.sidebar(), "the request again")
+            d.type("\x1bs")
+            d.wait(lambda: "You left the" in d.sidebar(), "the wait to stop on leaving the sidebar")
+            self.focus_sidebar()
+            d.type("jj")                     # the cursor went back to the open session
+            d.type("i")
+            d.wait(lambda: "Esc cancels" in d.sidebar(), "the last request")
+            self.assertEqual((len(windows()), other()), (1, True))
+            d.tmux("other", "kill-server")   # the user closes it
+        else:
+            d.wait(lambda: "open here? y/n" in d.sidebar(), "the question")
+            d.type("n\n")
+            d.wait(lambda: "open here? y/n" not in d.sidebar(), "the list again")
+            time.sleep(1.5)
+            self.assertEqual((len(windows()), other()), (1, True))
+            d.type("iy\n")
+        d.wait(lambda: len(windows()) == 2, "the session to open here")
+        d.wait(lambda: "--resume " + sid in d.tmux("s", "capture-pane", "-p", "-J", "-t", windows()[1]), "the same conversation")
+        self.assertFalse(other())
+        d.wait(lambda: "Other windows" not in d.sidebar() and "web" in d.sidebar(), "one row, now with the others")
+        d.wait(lambda: outside() and outside()["cwd"] == folder, "the same folder")
+        self.assertEqual(d.tmux("s", "display", "-p", "-t", windows()[1], "#{@label}").strip(), "web")
+
     def test_choosing_options_for_one_session(self):
         d = self.d
         d.wait(lambda: "○ api" in d.sidebar(), "the first session")
@@ -320,15 +398,15 @@ class EndToEnd(unittest.TestCase):
         def width():
             return d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_width}").strip()
 
-        save('{"title": "Mine", "theme": "midnight", "width": 36}')
-        d.wait(lambda: width() == "36" and "Mine" in d.sidebar() and "48;5;17" in d.sidebar("-e"),
+        save('{"title": "Mine", "theme": "midnight", "width": 32}')
+        d.wait(lambda: width() == "32" and "Mine" in d.sidebar() and "48;5;17" in d.sidebar("-e"),
                "the edited settings")
         save('{"title": "Yours",')
         d.wait(lambda: "config.json: error, line 1" in d.sidebar(), "the message")
         self.assertIn("Mine", d.sidebar())
-        self.assertEqual(width(), "36")
-        save('{"title": "Yours", "width": 32}')
-        d.wait(lambda: width() == "32" and "Yours" in d.sidebar() and "error" not in d.sidebar(), "the fixed file")
+        self.assertEqual(width(), "32")
+        save('{"title": "Yours", "width": 30}')
+        d.wait(lambda: width() == "30" and "Yours" in d.sidebar() and "error" not in d.sidebar(), "the fixed file")
 
     def focus_sidebar(self):
         def focused():
@@ -499,6 +577,70 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: "Start in which folder?" not in d.sidebar(), "the cancelled folder prompt")
         self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 2)
 
+    def test_chosen_shortcuts(self):
+        d = self.d
+        option = "Alt+" if WINDOWS else "⌥"
+        d.wait(lambda: "○ api" in d.sidebar() and option + "n new" in d.sidebar(), "the first session")
+
+        def pane():
+            return d.tmux("ui", "display", "-p", "-t", "deck", "#{pane_index}").strip()
+
+        config = os.path.join(d.home, ".config", "deckrail")
+        os.makedirs(config, exist_ok=True)
+        with open(os.path.join(config, "config.json"), "w") as f:
+            json.dump({"shortcuts": {"new": "g", "find": "off", "focus": ";", "sessions": "off"}}, f)
+        self.assertEqual(d.cli("reload").returncode, 0)
+        d.open()
+        d.wait(lambda: option + "g new" in d.sidebar() and option + "; sidebar" in d.sidebar(),
+               "the new keys in the hints")
+        self.assertNotIn(option + "1-9", d.sidebar())
+
+        def option_keys():
+            listed = d.tmux("ui", "list-keys", "-T", "root").splitlines()
+            keys = {line.split(" root ")[1].split()[0].strip('"') for line in listed}
+            # tmux has its own Option bindings for the mouse.
+            return {key for key in keys if key.startswith("M-") and "Mouse" not in key}
+        # The sidebar can show the new hints before the last key is bound.
+        d.wait(lambda: option_keys() == {"M-g", "M-;"}, "the new keys")
+
+        d.type("\x1bg")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+        before = pane()
+        d.type("\x1b;")
+        d.wait(lambda: pane() != before, "the focus to move")
+        d.type("\x1b;")
+        d.wait(lambda: pane() == before, "the focus to move back")
+
+    def test_going_to_a_session_from_another_terminal(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        d.type("\x1bn")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+
+        def active_window():
+            return d.tmux("s", "list-windows", "-t", "main", "-F", "#{?window_active,#{window_id},}").strip()
+
+        first, second = d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}").split()
+        self.focus_sidebar()
+        d.type("e\x7f\x7f\x7fTwo\n")
+        d.wait(lambda: "○ Two" in d.sidebar(), "the new name")
+
+        moved = d.cli("go", "api")
+        self.assertEqual((moved.returncode, moved.stdout, moved.stderr), (0, "", ""))
+        self.assertEqual(active_window(), first)
+        self.assertEqual(d.tmux("ui", "display", "-p", "-t", "deck:0.1", "#{pane_active}").strip(), "1")
+
+        self.assertEqual(d.cli("go", "nope").returncode, 1)
+        self.assertEqual(active_window(), first)
+
+        self.focus_sidebar()
+        d.type("q")
+        self.assertEqual(d.exit_code(), 0)
+        closed = d.cli("go", "tw")
+        self.assertEqual(closed.returncode, 0, closed.stderr)
+        self.assertIn("deckrail isn't open", closed.stdout)
+        self.assertEqual(active_window(), second)
+
     def test_session_marks(self):
         d = self.d
         d.wait(lambda: "○ api" in d.sidebar(), "the first session")
@@ -522,6 +664,97 @@ class EndToEnd(unittest.TestCase):
         self.focus_sidebar()
         d.type("c\x7f\x7f\x7f\n")
         d.wait(lambda: "●" not in d.sidebar(), "the cleared mark")
+
+    def test_split_view_side_by_side(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        d.type("\x1bn")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+        first, second = d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}").split()
+
+        def active_in(session):
+            return d.tmux("s", "display", "-p", "-t", session, "#{window_id}").strip()
+
+        def ui_panes():
+            return d.tmux("ui", "list-panes", "-t", "deck", "-F", "#{pane_index}").splitlines()
+
+        # Default 110-column window is too narrow for side-by-side panes (Windows refuses split view outright).
+        self.focus_sidebar()
+        d.type("v")
+        if WINDOWS:
+            d.wait(lambda: "isn't supported" in d.sidebar(), "Windows unsupported refusal")
+            return
+        d.wait(lambda: "too narrow" in d.sidebar(), "narrow-window refusal")
+        self.assertEqual(len(ui_panes()), 2)
+
+        def widen():
+            fcntl.ioctl(d.master, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 140, 0, 0))
+            os.killpg(d.proc.pid, signal.SIGWINCH)
+            d.wait(lambda: int(d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{window_width}").strip() or "0") >= 120,
+                   "widened terminal")
+
+        # Widen the terminal and open the split on the selected second session.
+        widen()
+        d.type("v")
+        d.wait(lambda: len(ui_panes()) == 3, "the side-by-side split pane")
+        self.assertEqual(active_in("main-split"), second)
+
+        # Both panes accept typing independently.
+        d.type("right-msg\n")
+        d.wait(lambda: "right-msg" in d.tmux("s", "capture-pane", "-p", "-t", "main-split:" + second),
+               "typing into right split pane")
+        d.tmux("ui", "select-pane", "-t", "deck:0.1")
+        d.type("left-msg\n")
+        d.wait(lambda: "left-msg" in d.tmux("s", "capture-pane", "-p", "-t", "main:" + active_in("main")),
+               "typing into left pane")
+
+        # Option+1 switches the last-used pane (right pane after focusing it).
+        d.tmux("ui", "select-pane", "-t", "deck:0.2")
+        d.type("\x1b1")
+        d.wait(lambda: active_in("main-split") == first, "Option+1 switching the right split pane")
+
+        # From another terminal, go switches the left pane and leaves the right one alone.
+        d.tmux("s", "set", "-w", "-t", second, "@label", "Two")
+        d.wait(lambda: "Two" in d.sidebar(), "the new name")
+        d.tmux("s", "select-window", "-t", "main:" + first)
+        self.assertEqual(d.cli("go", "Two").returncode, 0)
+        self.assertEqual((active_in("main"), active_in("main-split")), (second, first))
+        d.tmux("s", "set", "-w", "-u", "-t", second, "@label")
+        d.wait(lambda: "Two" not in d.sidebar(), "the old name")
+
+        # Reordering sessions with J/K keeps each grouped view on its own window.
+        d.tmux("ui", "select-pane", "-t", "deck:0.1")
+        d.type("\x1b2")
+        d.wait(lambda: active_in("main") == second, "Option+2 switching the left pane")
+        left_before, right_before = active_in("main"), active_in("main-split")
+        self.focus_sidebar()
+        d.type("K")
+        time.sleep(0.2)
+        self.assertEqual(active_in("main"), left_before)
+        self.assertEqual(active_in("main-split"), right_before)
+
+        def has_split():
+            return "main-split" in d.tmux("s", "list-sessions", "-F", "#{session_name}").splitlines()
+
+        # deckrail reload cleans up the layout and main-split while keeping both sessions running.
+        d.type("q")
+        self.assertEqual(d.exit_code(), 0)
+        self.assertEqual(d.cli("reload").returncode, 0)
+        self.assertFalse(has_split())
+        self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 2)
+
+        # Reopen: split is closed; widen again, open, and close with v without ending either session.
+        d.open()
+        d.wait(lambda: d.sidebar().count("api") == 2 and len(ui_panes()) == 2, "clean reopen after reload")
+        widen()
+        self.focus_sidebar()
+        d.type("v")
+        d.wait(lambda: len(ui_panes()) == 3, "reopened split pane")
+        self.focus_sidebar()
+        d.type("v")
+        # The pane goes first, and its session a moment later.
+        d.wait(lambda: len(ui_panes()) == 2 and not has_split(), "closed split pane")
+        self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 2)
 
 
 if __name__ == "__main__":

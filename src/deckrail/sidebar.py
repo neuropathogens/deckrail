@@ -4,13 +4,15 @@ import locale
 import os
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import unicodedata
 
 from deckrail import claude, folders, restore, terminals, tmux, windows
 from deckrail.claude import NEEDS_YOU, WORKING
-from deckrail.settings import MODELS, PERMISSIONS, WIDTHS, Settings
+from deckrail.settings import MODELS, PERMISSIONS, WIDTHS, Settings, shortcuts, valid_starting_point
+from deckrail.settings import SHORTCUTS as DEFAULT_KEYS
 
 if tmux.WINDOWS:
     from deckrail import wincurses as curses
@@ -19,8 +21,11 @@ else:
 
 SEP = claude.SEP
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-SHORTCUTS = "123456789n/"
+SHORTCUTS = "123456789n/"  # the codes ui.conf and cli.shortcut_bindings() send, whatever the keys are
 ESCAPE_TIMEOUT = 25
+END_TIMEOUT = 10        # seconds another window's session gets to end
+CLOSE_TIMEOUT = 300     # seconds to close it by hand, where deckrail can't end it
+RESUME_TIMEOUT = 30     # seconds to watch whether the conversation opens here
 MARK_COLORS = {
     "red": (196, 1),
     "orange": (208, 3),
@@ -33,18 +38,27 @@ MARK_COLORS = {
 }
 STARRED = "Starred"
 BUILT_IN = ["Sessions", "Shells", "Background", "Other windows"]
-HINTS = ["\u23251-9 switch  \u2325n new", "\u2325s sidebar", "\u2191\u2193 \u23ce open  e rename  / find", "n new  f folder  r resume",
+
+
+def shortcut_rows(rows, keys):
+    """Lines that show the Option keys in use. Shortcuts that are off are left out."""
+    lines = ("  ".join(text.replace("KEY", keys[name]) for name, text in row if keys[name] != "off") for row in rows)
+    return [line for line in lines if line]
+
+
+SHORTCUT_HINTS = [[("sessions", "⌥1-9 switch"), ("new", "⌥KEY new")], [("focus", "⌥KEY sidebar")]]
+SHORTCUT_HELP = [[("sessions", "⌥1-9 switch session")], [("new", "⌥KEY new"), ("find", "⌥KEY find")],
+                 [("focus", "⌥KEY   toggle focus")]]
+HINTS = [*shortcut_rows(SHORTCUT_HINTS, DEFAULT_KEYS), "\u2191\u2193 \u23ce open  e rename  / find", "n new  f folder  r resume",
          "s shell  x close  q quit", "* star  m section  J/K move", ", settings  u unread  ? help"]
 HELP = [
-    ("Anywhere", [
-        "⌥1-9 switch session", "⌥n new  ⌥/ find", "⌥s   toggle focus",
-    ]),
+    ("Anywhere", shortcut_rows(SHORTCUT_HELP, DEFAULT_KEYS)),
     ("Sidebar", [
-        "↑/k ↓/j select  w next", "Enter open  b copy", "Space select/toggle",
-        "1-9 switch  r resume", "n new  d same  f pick", "N pick model  s shell",
-        "e name x close t note", "* star  u mark unread", "m section  c mark",
-        "J/K move down/up", "Esc clear / to session", ", settings   / search",
-        "q quit   S save .md",
+        "↑/k ↓/j select  w next", "Enter open  1-9 switch", "Space select/toggle",
+        "b copy c mark r resume", "n new d same f pick", "N pick model  s shell",
+        "e name x close t note", "* star  u mark unread", "m section  i bring in",
+        "J/K move  P saved", "Esc clear / to session", ", settings   / search",
+        "q quit  S save v split",
     ]),
     ("Settings", [
         "↑/k ↓/j  select", "←/h →/l  change",
@@ -261,14 +275,21 @@ class Deck:
         self.settings = settings or Settings()
         self.shown = self.settings.theme(), self.settings["width"]  # as last applied
         self.refreshes = 0
+        self.keys = shortcuts(self.settings["shortcuts"])[0]  # bound when the layout started
         self.editing = None     # row number on the settings screen, or None
         self.options = None     # choices on the new session screen, or None
         self.option_row = 0     # row number on that screen
+        self.preset_open = False
+        self.preset_query = ""
+        self.preset_row = 0
+        self.preset_top = 0
+        self.preset_draft = None
         self.help_top = None    # first visible help row, or None when closed
         self.rows = []          # every session, in display order
         self.nav = []           # what the cursor moves over: section headers and visible rows
         self.hit = {}           # screen y -> item
         self.cursor = None      # key of the highlighted item
+        self.bringing = None    # the session that is being brought in from another window
         self.press = None       # (key, screen y) of the session the mouse button is held on
         self.focused = False
         self.unread = set()
@@ -282,6 +303,7 @@ class Deck:
         self.procs = claude.Processes()
         self.msg, self.msg_until = "", 0
         self.active = None
+        self.split_active = None
         self.sections = []
         self.top = 0
         self.search = ""
@@ -299,6 +321,12 @@ class Deck:
                 self.reread()
             self.apply()  # also what a save has taken in from the file
         attached, extra = claude.discover(self.procs)
+        pane_id = tmux.split_pane_id()
+        split_win = tmux.split_window_id() if pane_id else ""
+        if pane_id and not split_win:
+            tmux.ui("kill-pane", "-t", pane_id)
+            tmux.cleanup_split()
+        self.split_active = split_win or None
         rows = []
         snapshot = {}
         for w in attached:
@@ -308,6 +336,7 @@ class Deck:
                 section=STARRED if w["star"] else w["custom"] or ("Shells" if w["kind"] == "shell" else "Sessions"),
                 name=w["name"], mark=w["mark"], note=w["note"],
                 status="exited" if w["dead"] else (s or {}).get("status", ""), active=w["active"],
+                split=bool(split_win and w["win"] == split_win),
                 cwd=(s or {}).get("cwd"), sid=(s or {}).get("sessionId"))
             win = w["win"]
             if not w["dead"] and not w["job"] and w["kind"] != "shell":
@@ -316,8 +345,10 @@ class Deck:
                 elif win in self.remembered:
                     key, item = self.remembered[win]
                     snapshot[win] = (key, {"cwd": item["cwd"], "name": item["name"]})
-                if win in snapshot and w["note"]:
-                    snapshot[win][1]["note"] = w["note"]
+                if win in snapshot:  # what the person gave it, to be given back after a restart
+                    kept = {"note": w["note"], "star": w["star"], "section": w["custom"],
+                            "mark": w["mark"], "label": w["label"]}
+                    snapshot[win][1].update((k, v) for k, v in kept.items() if v)
             if self.settings["branch"] and s:
                 row["branch"] = self.git_branch(s.get("cwd"))
             rows.append(row)
@@ -327,7 +358,7 @@ class Deck:
             s = e["session"]
             row = dict(key="p%d" % s["pid"], win=None, name=e["name"], mark="",
                        status=s.get("status", ""), active=False, cwd=s.get("cwd"), sid=s.get("sessionId"),
-                       section=e["section"])
+                       pid=s["pid"], section=e["section"])
             if self.settings["branch"]:
                 row["branch"] = self.git_branch(s.get("cwd"))
             if "tty" in e:
@@ -347,14 +378,15 @@ class Deck:
         }
         for r in rows:
             before = self.last.get(r["key"])
-            if self.settings["notifications"] and not r["active"] and before is not None:
+            visible = r["active"] or r.get("split")
+            if self.settings["notifications"] and not visible and before is not None:
                 if r["status"] in NEEDS_YOU and before not in NEEDS_YOU:
                     notify(r["name"], True)
                 elif before in WORKING and r["status"] in ("idle", "exited"):
                     notify(r["name"], False)
-            if before in WORKING and r["status"] not in WORKING and not r["active"]:
+            if before in WORKING and r["status"] not in WORKING and not visible:
                 self.unread.add(r["key"])
-            if (r["active"] or r["status"] in WORKING) and r["key"] not in self.manual_unread:
+            if (visible or r["status"] in WORKING) and r["key"] not in self.manual_unread:
                 self.unread.discard(r["key"])
         self.last = {r["key"]: r["status"] for r in rows}
         self.unread &= set(self.last)
@@ -421,7 +453,7 @@ class Deck:
                 (i["key"] for i in self.nav if "header" not in i), None))
 
     def loud(self, r):
-        return r["active"] or r["key"] in self.unread or r["status"] in NEEDS_YOU
+        return r["active"] or r.get("split") or r["key"] in self.unread or r["status"] in NEEDS_YOU
 
     def plain_symbols(self):
         """Plain keyboard symbols: when chosen, or automatically on non-UTF-8 terminals."""
@@ -440,8 +472,74 @@ class Deck:
     def say(self, text, secs=4):
         self.msg, self.msg_until = text, time.time() + secs
 
+    def last_session_pane(self):
+        return tmux.ui("show", "-v", "-t", "deck", "@last_session_pane").stdout.strip() or "1"
+
     def to_main(self):
-        tmux.ui("select-pane", "-t", "deck:0.1")
+        target = "deck:0.2" if self.split_active and self.last_session_pane() == "2" else "deck:0.1"
+        tmux.ui("select-pane", "-t", target)
+
+    def window_width(self):
+        raw = tmux.ui("display", "-p", "-t", "deck:0.0", "#{window_width}").stdout.strip()
+        if raw.isdigit():
+            return int(raw)
+        if self.layout and self.layout.split()[0].isdigit():
+            return int(self.layout.split()[0])
+        return 0
+
+    def close_split(self):
+        """Close only the grouped second view; neither session window is ended."""
+        pane_id = tmux.ui("show", "-v", "-t", "deck", "@split_pane").stdout.strip()
+        if pane_id:
+            tmux.ui("kill-pane", "-t", pane_id)
+        tmux.cleanup_split()
+        self.split_active = None
+        self.say("Split view closed")
+
+    def toggle_split(self, r):
+        """Open the selected session side by side, switch it, or press again to close."""
+        if tmux.WINDOWS:
+            return self.say("Split view isn't supported on Windows")
+        if not r["win"]:
+            return self.say("Only sessions opened here")
+        pane_id = tmux.split_pane_id()
+        current_split = tmux.split_window_id() if pane_id else ""
+        if pane_id and not current_split:
+            tmux.ui("kill-pane", "-t", pane_id)
+            tmux.cleanup_split()
+        self.split_active = current_split or None
+        if current_split and r["win"] == current_split:
+            return self.close_split()
+        if current_split:
+            tmux.sessions("select-window", "-t", "%s:%s" % (tmux.SPLIT_SESSION, r["win"]))
+            tmux.ui("set", "-t", "deck", "@last_session_pane", "2")
+            self.split_active = r["win"]
+            self.unread.discard(r["key"])
+            self.manual_unread.discard(r["key"])
+            return self.to_main()
+        need = tmux.min_split_width(self.settings["width"])
+        have = self.window_width()
+        if have < need:
+            return self.say("Window too narrow for split (%d cols)" % need)
+        if tmux.sessions("has-session", "-t", tmux.SPLIT_SESSION).returncode:
+            created = tmux.sessions("new-session", "-d", "-t", tmux.MAIN_SESSION, "-s", tmux.SPLIT_SESSION)
+            if created.returncode:
+                return self.say("Could not open split view")
+        tmux.sessions("select-window", "-t", "%s:%s" % (tmux.SPLIT_SESSION, r["win"]))
+        main_cmd = tmux.program(sys.executable, os.path.join(tmux.HERE, "__main__.py"), "_split")
+        split = tmux.ui("split-window", "-h", "-P", "-F", "#{pane_id}", "-t", "deck:0.1",
+                        "-c", self.cwd(), *main_cmd)
+        pane_id = split.stdout.strip()
+        if split.returncode or not pane_id:
+            tmux.sessions("kill-session", "-t", tmux.SPLIT_SESSION)
+            return self.say("Could not open split view")
+        tmux.ui("set", "-t", "deck", "@split_pane", pane_id)
+        tmux.ui("set", "-t", "deck", "@last_session_pane", "2")
+        self.split_active = r["win"]
+        self.resize()
+        self.unread.discard(r["key"])
+        self.manual_unread.discard(r["key"])
+        tmux.ui("select-pane", "-t", pane_id)
 
     def cwd(self):
         """Where deckrail was last started from."""
@@ -449,15 +547,20 @@ class Deck:
         return path if os.path.isdir(path) else os.path.expanduser("~")
 
     def open_window(self, command, kind="claude", cwd=None, job=""):
-        r = tmux.sessions("new-window", "-t", "main:", "-c", cwd or self.cwd(), "-P", "-F", "#{window_id}", *command)
+        pane = self.last_session_pane() if self.split_active else "1"
+        session = tmux.target_session(bool(self.split_active), pane)
+        r = tmux.sessions("new-window", "-t", session + ":", "-c", cwd or self.cwd(), "-P", "-F", "#{window_id}", *command)
         win = r.stdout.strip()
         if r.returncode or not win:
             return self.say("Could not open it")
         tmux.sessions("set", tmux.SCOPE, "-t", win, "@kind", kind)
         if job:
             tmux.sessions("set", tmux.SCOPE, "-t", win, "@job", job)
+        if session == tmux.SPLIT_SESSION:
+            self.split_active = win
         self.cursor = win
         self.to_main()
+        return win
 
     def new(self, cwd=None, **options):
         if cwd and os.path.isdir(cwd):
@@ -513,6 +616,102 @@ class Deck:
         if not claude.write_private_file(target, md):
             return self.say("Could not save file")
         self.say("Saved to " + short_path(target))
+
+    # ---- bringing in a session from another window ------------------------
+    def bring(self, r):
+        """Move a conversation from another window to deckrail. It must never run in both."""
+        if self.waiting():
+            return self.say("One at a time")
+        if r["win"]:
+            return self.say("It's already open here")
+        if r["section"] != "Other windows":
+            return self.say("Press Enter to open it")
+        s = self.look(r["pid"])
+        problem = self.cannot_bring(s)
+        if problem:
+            return self.say(problem)
+        if not tmux.WINDOWS:
+            if not (self.ask("End it there, open here? y/n") or "").lower().startswith("y"):
+                return
+            # It may have started working, or ended, while the question was on screen.
+            before, s = s, self.look(r["pid"])
+            changed = s and any(s.get(k) != before.get(k) for k in ("sessionId", "startedAt"))
+            problem = "It changed, so it stays there" if changed else self.cannot_bring(s)
+            if problem:
+                return self.say(problem)
+            if not claude.end(s):
+                return self.say("Can't end it, so it stays there")
+        self.focused = True  # the key came from here; the next poll tells when that changes
+        self.bringing = {"session": s, "name": r["name"],
+                         "until": time.monotonic() + (CLOSE_TIMEOUT if tmux.WINDOWS else END_TIMEOUT)}
+
+    def look(self, pid):
+        """A session as it is right now, or None."""
+        return claude.live_sessions(claude.Processes()).get(pid)
+
+    def cannot_bring(self, s):
+        """Why a session has to stay in its window, or None."""
+        if s is None:
+            return "It isn't running any more"
+        status, cwd = s.get("status"), s.get("cwd")
+        if status in WORKING:
+            return "It's still working"
+        if status in NEEDS_YOU:
+            return "It's waiting for an answer"
+        if status != "idle":
+            return "It isn't idle"
+        if not isinstance(cwd, str) or not os.path.isdir(cwd):
+            return "No such folder"
+        if not claude.find_conversation(s.get("sessionId")):
+            return "Nothing to resume yet"
+        if not claude.same_process(s):
+            return "Can't tell if that's still its process"
+        return None
+
+    def waiting(self):
+        """Whether the other window's session still has to end."""
+        return self.bringing is not None and "win" not in self.bringing
+
+    def stop_bringing(self, text, back="To get it back"):
+        """Give up. Where the other session was asked to end, say how to get it back."""
+        s, self.bringing = self.bringing["session"], None
+        if not back:
+            return self.say(text, 6)
+        self.say("%s. %s, go to %s and run: claude --resume %s" % (text, back, short_path(s["cwd"]), s["sessionId"]), 60)
+
+    def keep_bringing(self):
+        """The next step, if it's time for it. Runs after every refresh."""
+        if self.bringing is None:
+            return
+        s, now = self.bringing["session"], time.monotonic()
+        if not self.waiting():
+            row = next((r for r in self.rows if r["win"] == self.bringing["win"]), None)
+            if row is None or row["status"] == "exited":
+                self.stop_bringing("It didn't open here")
+            elif row["sid"] or now > self.bringing["until"]:
+                self.bringing = None
+        elif claude.ended(s):
+            if any(x.get("sessionId") == s["sessionId"]
+                   for x in claude.live_sessions(claude.Processes()).values()):
+                return self.stop_bringing("It's open somewhere else too", back="")
+            win = os.path.isdir(s["cwd"]) and self.open_window(
+                claude.command(self.settings, "--resume", s["sessionId"]), cwd=s["cwd"])
+            if not win:
+                return self.stop_bringing("It didn't open here")
+            if s.get("name") and s.get("nameSource") != "derived":
+                # A name Claude Code chose is carried over for now, but not saved as the person's own.
+                option = "@label" if s.get("nameSource") == "user" else "@carried"
+                tmux.sessions("set", tmux.SCOPE, "-t", win, option, self.bringing["name"])
+            self.bringing.update(win=win, until=now + RESUME_TIMEOUT)
+        elif now > self.bringing["until"]:
+            if tmux.WINDOWS:
+                self.stop_bringing("It's still open there, so deckrail stopped waiting", back="")
+            else:
+                self.stop_bringing("It hasn't ended, so it stays there", "If it ends later")
+        elif tmux.WINDOWS and (self.look(s["pid"]) or s).get("sessionId") != s["sessionId"]:
+            self.stop_bringing("There's another conversation in that window now", back="")
+        elif tmux.WINDOWS and not self.focused:  # Esc can't reach the sidebar from there
+            self.stop_bringing("You left the sidebar, so deckrail stopped waiting", back="")
 
     def option(self, r, name, value):
         """Set or, with an empty value, clear a tmux option that stays with the session."""
@@ -613,6 +812,13 @@ class Deck:
         closed = self.settings["collapsed"]
         self.settings["collapsed"] = [s for s in closed if s != name] if name in closed else closed + [name]
 
+    def restore_view_windows(self):
+        """Re-select each view's window explicitly after a swap so grouped sessions stay put."""
+        if self.active:
+            tmux.sessions("select-window", "-t", "%s:%s" % (tmux.MAIN_SESSION, self.active))
+        if self.split_active:
+            tmux.sessions("select-window", "-t", "%s:%s" % (tmux.SPLIT_SESSION, self.split_active))
+
     def shift(self, item, step):
         """Move a section, or a session within its section, up or down."""
         if "header" in item:
@@ -629,8 +835,7 @@ class Deck:
             return self.say("Only sessions opened here")
         if 0 <= i + step < len(group):
             tmux.sessions("swap-window", "-d", "-s", item["win"], "-t", group[i + step]["win"])
-            if self.active:
-                tmux.sessions("select-window", "-t", self.active)
+            self.restore_view_windows()
 
     def release(self, y):
         """The button came up: open the pressed session, or drop it if the pointer is on another row."""
@@ -674,8 +879,8 @@ class Deck:
         step = 1 if j > i else -1
         for n in range(i + step, j + step, step):
             tmux.sessions("swap-window", "-d", "-s", r["win"], "-t", group[n])
-        if i != j and self.active:
-            tmux.sessions("select-window", "-t", self.active)
+        if i != j:
+            self.restore_view_windows()
 
     # ---- settings screen --------------------------------------------------
     def reread(self):
@@ -794,15 +999,26 @@ class Deck:
             self.change_option(-1)
         elif c in ("\n", "\r", curses.KEY_ENTER):
             options, self.options = self.options, None
-            self.new(**options)
+            if self.preset_draft is not None:
+                name, folder = self.preset_draft
+                self.preset_draft = None
+                self.save_starting_point(name, folder, **options)
+                self.preset_query = ""
+                self.preset_row = 0
+            else:
+                self.new(**options)
         elif c in ("\x1b", "q"):
             self.options = None
+            self.preset_draft = None
 
     def draw_options(self):
         rows = [("model", "Model", MODELS[self.options["model"]]),
                 ("permissions", "Permissions", PERMISSIONS[self.options["permissions"]][1])]
         keys = "Enter start  esc cancel" if self.plain_symbols() else "⏎ start  esc cancel"
-        self.draw_choices("New session", rows, self.option_row, self.options["permissions"],
+        title = "Save starting point" if self.preset_draft is not None else "New session"
+        if self.preset_draft is not None:
+            keys = "Enter save  esc cancel"
+        self.draw_choices(title, rows, self.option_row, self.options["permissions"],
                           "option", keys)
 
     def resize(self):
@@ -825,12 +1041,14 @@ class Deck:
         self.unread.discard(r["key"])
         self.manual_unread.discard(r["key"])
         if r["win"]:
-            tmux.sessions("select-window", "-t", r["win"])
+            pane = self.last_session_pane() if self.split_active else "1"
+            session = tmux.target_session(bool(self.split_active), pane)
+            tmux.sessions("select-window", "-t", "%s:%s" % (session, r["win"]))
             self.to_main()
         elif r["section"] == "Background":
             self.open_window(tmux.program(claude.executable(), "attach", r["job"]), job=r["job"])
         else:
-            result = terminals.focus("/dev/" + r["tty"])
+            result = terminals.focus("/dev/" + r["tty"]) if r["tty"] else terminals.FocusResult.NOT_FOUND
             if result is terminals.FocusResult.TAB_SELECTED:
                 self.say("Tab found, switch to it")
             elif result is terminals.FocusResult.NOT_FOUND:
@@ -939,6 +1157,187 @@ class Deck:
         finally:
             self.scr.timeout(250)
 
+    def starting_points_key(self, c):
+        matches = self.starting_point_matches(self.preset_query)
+        rows = [None] + [i for i, _ in matches]
+        self.preset_row = min(self.preset_row, len(rows) - 1)
+        index = rows[self.preset_row]
+
+        if c == "\x1b":
+            self.preset_open = False
+        elif c == curses.KEY_DOWN:
+            self.preset_row = min(self.preset_row + 1, len(rows) - 1)
+        elif c == curses.KEY_UP:
+            self.preset_row = max(0, self.preset_row - 1)
+        elif c in ("\n", "\r", curses.KEY_ENTER):
+            if index is None:
+                name = self.ask("Starting point name")
+                if not name:
+                    return
+                folder = self.pick_folder()
+                if not folder:
+                    return
+                folder = os.path.expanduser(folder)
+                if not os.path.isabs(folder):
+                    folder = os.path.join(self.cwd(), folder)
+                if not os.path.isdir(folder):
+                    return self.say("No such folder")
+                self.preset_draft = (name, folder)
+                self.choose_options()
+            elif self.start_starting_point(index):
+                self.preset_open = False
+        elif c == "\t" and index is not None:
+            item = self.raw_starting_points()[index]
+            name = self.ask("Rename starting point", item["name"])
+            if name and self.rename_starting_point(index, name):
+                self.preset_query = ""
+                self.preset_row = 0
+        elif c == "\x04" and index is not None:
+            answer = self.ask("Delete starting point? [y/N]")
+            if answer and answer.lower() in ("y", "yes"):
+                self.delete_starting_point(index)
+                self.preset_row = 0
+        elif c in ("\x7f", "\b", curses.KEY_BACKSPACE):
+            self.preset_query = self.preset_query[:-1]
+            self.preset_row = 0
+        elif isinstance(c, str) and len(c) == 1 and c.isprintable():
+            self.preset_query += c
+            self.preset_row = 1 if self.starting_point_matches(self.preset_query) else 0
+
+    def draw_starting_points(self):
+        h, w = self.scr.getmaxyx()
+        self.put(0, 0, self.fit(" Starting points", w - 1),
+                 self.c(7) | curses.A_BOLD)
+        self.put(1, 0, self.fit(" /" + self.preset_query, w - 1),
+                 self.c(6))
+
+        matches = self.starting_point_matches(self.preset_query)
+        rows = [None] + [item for _, item in matches]
+        self.preset_row = min(self.preset_row, len(rows) - 1)
+        room = max(0, (h - 6) // 3)
+
+        if room:
+            if self.preset_row < self.preset_top:
+                self.preset_top = self.preset_row
+            elif self.preset_row >= self.preset_top + room:
+                self.preset_top = self.preset_row - room + 1
+            self.preset_top = max(0, min(self.preset_top, len(rows) - room))
+
+        y = 2
+        for n, item in enumerate(
+                rows[self.preset_top:self.preset_top + room],
+                self.preset_top):
+            selected = n == self.preset_row
+            attr = curses.A_REVERSE if selected else self.c(6)
+            if item is None:
+                self.put(y, 0, self.fit(" + New starting point", w - 1), attr)
+            else:
+                self.put(y, 0, self.fit(" " + item["name"], w - 1), attr)
+                self.put(y + 1, 0, self.fit_tail(" " + item["folder"], w - 1),
+                         self.c(1))
+                risky = item["permissions"] == "never-ask"
+                permission = "! NEVER ASK" if risky else PERMISSIONS[item["permissions"]][1]
+                detail = permission + " | " + MODELS[item["model"]]
+                self.put(y + 2, 0, self.fit(" " + detail, w - 1),
+                         self.c(2) | curses.A_BOLD if risky else self.c(1))
+            y += 3
+
+        if self.msg and time.time() < self.msg_until:
+            self.put(h - 4, 0, self.fit(" " + self.msg, w - 1), self.c(2))
+        self.put(h - 3, 0, self.fit(" Type to filter", w - 1), self.c(1))
+        self.put(h - 2, 0, self.fit(" Enter open  Tab rename", w - 1), self.c(1))
+        self.put(h - 1, 0, self.fit(" Ctrl+D delete  Esc back", w - 1), self.c(1))
+
+    def raw_starting_points(self):
+        items = self.settings.values.get("starting_points", [])
+        return items if isinstance(items, list) else []
+
+    def starting_point_matches(self, query=""):
+        return [
+            (i, item)
+            for i, item in enumerate(self.raw_starting_points())
+            if valid_starting_point(item)
+            and query.casefold() in item["name"].casefold()
+        ]
+
+    def save_starting_point(self, name, folder, model, permissions):
+        name = name.strip()
+        if not name or not folder:
+            self.say("Name and folder required")
+            return False
+        folder = os.path.expanduser(folder)
+        if not os.path.isabs(folder):
+            folder = os.path.join(self.cwd(), folder)
+        if not os.path.isdir(folder):
+            self.say("No such folder")
+            return False
+        if model not in MODELS or permissions not in PERMISSIONS:
+            self.say("Invalid session options")
+            return False
+        if not self.reread():  # as in change()
+            return False
+        items = list(self.raw_starting_points())
+        if any(valid_starting_point(item) and item["name"].casefold() == name.casefold()
+               for item in items):
+            self.say("Name already exists")
+            return False
+        items.append(dict(name=name, folder=folder, model=model,
+                          permissions=permissions))
+        self.settings["starting_points"] = items
+        self.say("Starting point saved")
+        return True
+
+    def start_starting_point(self, index):
+        items = self.raw_starting_points()
+        if not 0 <= index < len(items) or not valid_starting_point(items[index]):
+            return False
+        item = items[index]
+        if not os.path.isdir(item["folder"]):
+            self.say("No such folder")
+            return False
+        self.new(item["folder"], model=item["model"],
+                 permissions=item["permissions"])
+        return True
+
+    def reread_starting_point(self, index):
+        """reread(), then the entries and where the chosen one is now. None when it can't be changed."""
+        items = self.raw_starting_points()
+        if not 0 <= index < len(items) or not valid_starting_point(items[index]):
+            return None
+        chosen = items[index]
+        if not self.reread():
+            return None
+        items = list(self.raw_starting_points())
+        if chosen not in items:  # edited or removed by hand
+            return self.say("It changed in config.json")
+        return items, items.index(chosen)
+
+    def rename_starting_point(self, index, name):
+        name = name.strip()
+        found = name and self.reread_starting_point(index)
+        if not found:
+            return False
+        items, index = found
+        if any(i != index and valid_starting_point(item)
+               and item["name"].casefold() == name.casefold()
+               for i, item in enumerate(items)):
+            self.say("Name already exists")
+            return False
+        items[index] = dict(items[index], name=name)
+        self.settings["starting_points"] = items
+        self.say("Starting point renamed")
+        return True
+
+    def delete_starting_point(self, index):
+        found = self.reread_starting_point(index)
+        if not found:
+            return False
+        items, index = found
+        del items[index]
+        self.settings["starting_points"] = items
+        self.say("Starting point deleted")
+        return True
+
     def next_waiting(self):
         """Open the next session that is waiting, or else the next unread one."""
         # Start after the selected row and wrap around, so repeated presses move on.
@@ -971,9 +1370,18 @@ class Deck:
             if target is None:
                 return
             self.help_top = None
-        elif c == "?" and not self.searching:
+        elif c == "?" and not self.searching and not self.preset_open:
             self.help_top = 0
             return
+        if self.preset_open:
+            if target is not None:
+                self.preset_open = False
+                self.preset_draft = None
+                self.options = None
+            elif self.options is None:
+                return self.starting_points_key(c)
+            else:
+                return self.options_key(c)
         if self.searching and c != curses.KEY_MOUSE and target != "/":
             if target is not None:
                 return
@@ -1076,7 +1484,7 @@ class Deck:
                 self.close_sessions(targets)
         elif r and "header" in r and c == "e":
             self.rename_section(r["header"])
-        elif r and "header" in r and isinstance(c, str) and c in "x*mdcbtS":
+        elif r and "header" in r and isinstance(c, str) and c in "x*mdcbtvSi":
             self.say("Choose a session first")
         elif c in ("*", "m", "c", "t") and r:
             if not r["win"]:
@@ -1097,6 +1505,11 @@ class Deck:
             self.activate(self.rows[int(c) - 1])
         elif c == "n":
             self.new()
+        elif c == "P":
+            self.preset_open = True
+            self.preset_query = ""
+            self.preset_row = 0
+            self.preset_top = 0
         elif c == "N":
             self.choose_options()
         elif c == "f":
@@ -1114,8 +1527,12 @@ class Deck:
                 self.new(cwd)
         elif c == "b" and r:
             self.branch(r)
+        elif c == "v" and r:
+            self.toggle_split(r)
         elif c == "S" and r:
             self.save_conversation(r)
+        elif c == "i" and r:
+            self.bring(r)
         elif c == "r":
             self.open_window(claude.command(self.settings, "--resume"), kind="resume")
         elif c == "s":
@@ -1132,7 +1549,14 @@ class Deck:
                 return self.say("Close it in its window")
             self.close_sessions(r)
         elif c == "q":
+            if tmux.WINDOWS and self.waiting():  # nobody would expect it to open later
+                self.bringing = None
             tmux.detach()
+        elif c == "\x1b" and self.waiting():
+            if tmux.WINDOWS:
+                self.stop_bringing("Cancelled", back="")
+            else:
+                self.stop_bringing("It won't open here", "If it ends there")
         elif c == "\x1b" and self.selected:
             self.selected.clear()
         elif c in ("\x1b", "\t", curses.KEY_RIGHT):
@@ -1197,10 +1621,24 @@ class Deck:
         except curses.error:
             return 0
 
+    def shortcut_lines(self, rows, plain):
+        """Like the same lines in HINTS and HELP, with the keys from the settings."""
+        lines = shortcut_rows(rows, self.keys)
+        return [t.replace("⌥", "Alt+") for t in lines] if plain or tmux.WINDOWS else lines
+
+    def hints(self, plain):
+        rest = (PLAIN_HINTS if plain else HINTS)[len(SHORTCUT_HINTS):]
+        return self.shortcut_lines(SHORTCUT_HINTS, plain) + rest
+
+    def help_text(self, plain):
+        (title, _), *rest = PLAIN_HELP if plain else HELP
+        lines = self.shortcut_lines(SHORTCUT_HELP, plain)
+        return [(title, lines), *rest] if lines else rest
+
     def draw_help(self, h, w):
         plain = self.plain_symbols()
         rows = []
-        for title, lines in PLAIN_HELP if plain else HELP:
+        for title, lines in self.help_text(plain):
             rows.append((title, self.c(7) | curses.A_BOLD))
             rows.extend((line, self.c(1)) for line in lines)
         # Keep the controls visible while scrolling, unless only one row fits.
@@ -1229,6 +1667,9 @@ class Deck:
             return self.scr.refresh()
         if self.options is not None:
             self.draw_options()
+            return self.scr.refresh()
+        if self.preset_open:
+            self.draw_starting_points()
             return self.scr.refresh()
         plain = self.plain_symbols()
         title = "/" + self.search if self.searching else self.settings["title"]
@@ -1268,7 +1709,7 @@ class Deck:
                 lines.append(new)
         if new not in lines:
             lines += [(None, ""), new]
-        help_rows = (PLAIN_HINTS if plain else HINTS) if h > 24 and self.settings["hints"] else []
+        help_rows = self.hints(plain) if h > 24 and self.settings["hints"] else []
         has_marks = w - 7 > 5 and any(r.get("mark") for r in self.rows)
         room = max(1, h - 2 - len(help_rows) - 1)
         limit = max(0, len(lines) - room)
@@ -1301,6 +1742,8 @@ class Deck:
             attr = self.c(7) | curses.A_BOLD if self.loud(item) else self.c(6)
             if item["active"]:
                 attr, sa = self.c(5) | curses.A_BOLD, self.c(5) | curses.A_BOLD
+            elif item.get("split"):
+                attr, sa = self.c(5), self.c(5)
             if self.focused and item["key"] == self.cursor:
                 attr = sa = curses.A_REVERSE
             num = str(val + 1) if val < 9 else " "
@@ -1322,11 +1765,16 @@ class Deck:
             else:
                 name = self.fit(item["name"], name_room)
             self.put(y, name_x, name, attr)
-            self.put(y, w - 4, " " + num + " ", attr if item["active"] or attr == curses.A_REVERSE else self.c(1))
+            self.put(y, w - 4, " " + num + " ",
+                     attr if item["active"] or item.get("split") or attr == curses.A_REVERSE else self.c(1))
         base = h - len(help_rows)
-        note = self.msg if time.time() < self.msg_until else self.settings.error
-        if note:
-            self.put(base - 1, 0, self.fit(" " + note, w - 1), self.c(3))
+        msg = self.msg if time.time() < self.msg_until else ""
+        if not msg and self.waiting():
+            msg = ("Close it in its window and it opens here" if tmux.WINDOWS else "Waiting for it to end") + ". Esc cancels"
+        msg = msg or self.settings.error
+        wrapped = textwrap.wrap(msg, max(1, w - 2), break_on_hyphens=False)
+        for n, t in enumerate(wrapped):
+            self.put(base - len(wrapped) + n, 0, self.fit(" " + t, w - 1), self.c(3))
         for n, t in enumerate(help_rows):
             self.put(base + n, 0, self.fit(" " + t, w - 1), self.c(1))
         self.scr.refresh()
@@ -1370,6 +1818,7 @@ class Deck:
         while True:
             if time.time() - polled > 1:
                 self.refresh()
+                self.keep_bringing()
                 active, _, layout = tmux.ui("display", "-p", "-t", "deck:0.0",
                                             "#{pane_active} #{window_width} #{window_panes}").stdout.strip().partition(" ")
                 self.focused = active == "1"
