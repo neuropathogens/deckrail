@@ -305,6 +305,21 @@ def read_conversation(path):
     return meta, turns
 
 
+def last_answer(turns):
+    """Return the latest assistant answer after tool use, excluding tool blocks."""
+    for role, blocks in reversed(turns):
+        if role == "assistant":
+            last_tool = max((i for i, (kind, _) in enumerate(blocks) if kind == "tool"), default=-1)
+            texts = [text for kind, text in blocks[last_tool + 1:] if kind == "text"]
+            if texts:
+                return "\n\n".join(texts)
+            if last_tool >= 0:
+                prior = [text for kind, text in blocks[:last_tool] if kind == "text"]
+                if prior:
+                    return prior[-1]
+    return ""
+
+
 def format_date(timestamp, path=None):
     """Format an ISO timestamp or file mtime as YYYY-MM-DD HH:MM."""
     if isinstance(timestamp, str) and timestamp.strip():

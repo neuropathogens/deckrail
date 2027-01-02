@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest import mock
 
-from deckrail import claude, cli, folders, restore, settings, sidebar, terminals, tmux, wincurses, windows
+from deckrail import clipboard, claude, cli, folders, restore, settings, sidebar, terminals, tmux, wincurses, windows
 from deckrail.settings import PERMISSIONS, Settings
 
 
@@ -1532,7 +1532,7 @@ class Rows(unittest.TestCase):
         self.assertIn("Alt+1-9 switch session" if tmux.WINDOWS else "⌥1-9 switch session", lines)
         self.assertIn("J/K move  P saved", lines)
         self.assertIn("Space select/toggle", lines)
-        self.assertIn("Esc clear / to session", lines)
+        self.assertIn("Esc clear  / search", lines)
         self.assertIn("Esc or , or q  back", lines)
         self.assertNotIn("…", "".join(lines))
         with mock.patch.object(self.deck, "to_main") as focus:
@@ -4301,6 +4301,69 @@ class PlainSymbols(unittest.TestCase):
             for _y, _x, text in drawn:
                 self.assertTrue(text.isascii())
             self.assertTrue(any("Start in which folder? Tab" in t for _y, _x, t in drawn))
+
+
+class CopyAnswer(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.deck = sidebar.Deck(mock.Mock(), Settings(os.path.join(d.name, "config.json")))
+        self.deck.say = mock.Mock()
+
+    def run_background_copy(self, row):
+        with mock.patch.object(sidebar.threading, "Thread") as thread:
+            self.deck.copy_answer(row)
+            thread.call_args.kwargs["target"]()
+
+    def test_last_answer_starts_after_last_tool_call(self):
+        turns = [("assistant", [("text", "Let me check."), ("tool", "Read"),
+                                ("text", "The answer."), ("tool", "Search"),
+                                ("text", "Final answer.")])]
+        self.assertEqual(claude.last_answer(turns), "Final answer.")
+
+    def test_last_answer_uses_partial_text_if_tool_is_still_running(self):
+        turns = [("assistant", [("text", "Earlier note."), ("tool", "Read"),
+                                ("text", "Current update."), ("tool", "Search")])]
+        self.assertEqual(claude.last_answer(turns), "Current update.")
+        self.assertEqual(claude.last_answer([("assistant", [("tool", "Read")])]), "")
+
+    def test_copy_passes_text_on_stdin(self):
+        with mock.patch.object(clipboard.sys, "platform", "linux"), \
+                mock.patch.object(clipboard.tmux, "copy_command", return_value="xclip -in"), \
+                mock.patch.object(clipboard.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            self.assertTrue(clipboard.copy('text $(example) "quoted"'))
+        self.assertEqual(run.call_args.args[0], ["xclip", "-in"])
+        self.assertEqual(run.call_args.kwargs["input"], b'text $(example) "quoted"')
+
+    def test_missing_or_slow_helper(self):
+        with mock.patch.object(clipboard.sys, "platform", "linux"), \
+                mock.patch.object(clipboard.tmux, "copy_command", return_value=""):
+            self.assertFalse(clipboard.copy("text"))
+        with mock.patch.object(clipboard.sys, "platform", "linux"), \
+                mock.patch.object(clipboard.tmux, "copy_command", return_value="xclip"), \
+                mock.patch.object(clipboard.subprocess, "run", side_effect=subprocess.TimeoutExpired("xclip", 5)):
+            self.assertFalse(clipboard.copy("text"))
+
+    def test_copy_answer_rejects_shell(self):
+        self.deck.copy_answer({"kind": "shell"})
+        self.deck.say.assert_called_once_with("Shells have no answer")
+
+    def test_copy_answer_reports_no_answer_yet(self):
+        with mock.patch.object(claude, "find_conversation", return_value="conversation"), \
+                mock.patch.object(claude, "read_conversation", return_value=({}, [])), \
+                mock.patch.object(clipboard, "copy") as copy:
+            self.run_background_copy({"kind": "claude", "sid": "sid"})
+        copy.assert_not_called()
+        self.deck.say.assert_called_once_with("No answer yet")
+
+    def test_copy_answer_when_session_is_still_working(self):
+        parsed = ({}, [("assistant", [("text", "The current answer")])])
+        with mock.patch.object(claude, "find_conversation", return_value="conversation"), \
+                mock.patch.object(claude, "read_conversation", return_value=parsed), \
+                mock.patch.object(clipboard, "copy", return_value=True) as copy:
+            self.run_background_copy({"kind": "claude", "sid": "sid", "status": "busy"})
+        copy.assert_called_once_with("The current answer")
+        self.deck.say.assert_called_once_with("Copied last answer (still working)")
 
 
 if __name__ == "__main__":
