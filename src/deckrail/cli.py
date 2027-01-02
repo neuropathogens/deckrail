@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import plistlib
 import shutil
 import stat
 import subprocess
@@ -153,6 +154,86 @@ def check_sidebar_log():
     return True, "no crashes recorded (empty log)"
 
 
+def read_domain_plist(domain):
+    """A macOS preferences domain as a dict, read only, or None when it cannot be read."""
+    try:
+        done = subprocess.run(["defaults", "export", domain, "-"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+        if done.returncode == 0 and done.stdout:
+            prefs = plistlib.loads(done.stdout)
+            if isinstance(prefs, dict):
+                return prefs
+    except Exception:
+        # plistlib can raise ExpatError or struct.error on malformed files; doctor still runs.
+        pass
+    path = os.path.join(os.path.expanduser("~"), "Library", "Preferences", domain + ".plist")
+    try:
+        with open(path, "rb") as f:
+            prefs = plistlib.load(f)
+        return prefs if isinstance(prefs, dict) else None
+    except Exception:
+        return None
+
+
+def terminal_profile_state(prefs):
+    """(on, profile name) from Terminal's defaults: on is True, False (also when unset) or None."""
+    if not isinstance(prefs, dict):
+        return None, ""
+    name = prefs.get("Default Window Settings")
+    profiles = prefs.get("Window Settings")
+    if not isinstance(name, str) or not name or not isinstance(profiles, dict):
+        return None, ""
+    profile = profiles.get(name)
+    if not isinstance(profile, dict):
+        return None, name
+    value = profile.get("useOptionAsMetaKey", False)
+    if not isinstance(value, (bool, int)):
+        return None, name
+    return bool(value), name
+
+
+def iterm_profile_state(prefs):
+    """(on, profile name) from iTerm2's defaults: on is True for Esc+ (2), else False or None."""
+    if not isinstance(prefs, dict):
+        return None, ""
+    guid = prefs.get("Default Bookmark Guid")
+    profiles = prefs.get("New Bookmarks")
+    if not isinstance(guid, str) or not guid or not isinstance(profiles, list):
+        return None, ""
+    for profile in profiles:
+        if isinstance(profile, dict) and profile.get("Guid") == guid:
+            name = profile.get("Name")
+            label = name if isinstance(name, str) and name else guid
+            value = profile.get("Option Key Sends", 0)
+            if not isinstance(value, int) or isinstance(value, bool):
+                return None, label
+            # Only Esc+ (2) sends the ESC prefix; Meta (1) sets the high bit and breaks Option+1.
+            return value == 2, label
+    return None, ""
+
+
+def option_key_check():
+    """Option-as-Meta on macOS as (ok, message), with ok True, False or None (not a failure)."""
+    program = os.environ.get("TERM_PROGRAM", "")
+    if program in ("", "tmux"):
+        # tmux replaces TERM_PROGRAM with "tmux"; LC_TERMINAL still names the outer terminal.
+        program = os.environ.get("LC_TERMINAL", "")
+    if program == "Apple_Terminal":
+        on, name = terminal_profile_state(read_domain_plist("com.apple.Terminal"))
+        app, where = "Terminal", 'Settings > Profiles > Keyboard > "Use Option as Meta key"'
+    elif program in ("iTerm.app", "iTerm2"):
+        on, name = iterm_profile_state(read_domain_plist("com.googlecode.iterm2"))
+        app, where = "iTerm2", 'Settings > Profiles > Keys (set the Option key to "Esc+")'
+    else:
+        return None, "not checked for this terminal; on macOS Option must act as Meta (see README)"
+    which = ' (profile "%s")' % name if name else ""
+    if on is True:
+        return True, "on in %s%s; Option acts as Meta" % (app, which)
+    if on is False:
+        return False, "off in %s%s; turn on %s" % (app, which, where)
+    return None, "unknown in %s%s (could not read that profile's setting); on macOS Option must act as Meta (see README)" % (app, which)
+
+
 def doctor():
     """Report each setup check without starting sessions or changing any files."""
     bad = tmux.problem(require_version=True)
@@ -166,9 +247,12 @@ def doctor():
         ("shortcuts", (True, describe_shortcuts(values))),
         ("sidebar.log", check_sidebar_log()),
     ]
+    if sys.platform == "darwin":
+        checks.append(("Option key", option_key_check()))
     for label, (ok, message) in checks:
-        print("%s %s: %s" % ("OK" if ok else "FAIL", label, message))
-    return int(any(not ok for _, (ok, _) in checks))
+        level = "OK" if ok is True else ("FAIL" if ok is False else "INFO")
+        print("%s %s: %s" % (level, label, message))
+    return int(any(ok is False for _, (ok, _) in checks))
 
 
 def sidebar_pane():

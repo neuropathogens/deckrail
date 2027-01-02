@@ -176,13 +176,15 @@ The Option keys that work from anywhere can be changed too, for example when you
 - `deckrail status`: list running sessions with status and name, even when deckrail is closed (missing status shows as `unknown`)
 - `deckrail status --json`: print running sessions as a JSON array of `name` and `status` objects (`[]` when none)
 - `deckrail go NAME`: switch to a session from another terminal. Part of the name is enough if only one session has it, and case doesn't matter. If deckrail is closed, you'll see that session when you open it. Exits 1 and changes nothing when no session or several match.
-- `deckrail doctor`: check tmux, Claude Code, settings and the sidebar crash log without starting sessions or changing files
+- `deckrail doctor`: check tmux, Claude Code, settings and the sidebar crash log (and on macOS, the Option key) without starting sessions or changing files
 - `deckrail reload`: restart the layout without touching sessions
 - `deckrail stop`: end every session and quit
 
 Set `DECKRAIL_CLAUDE` if `claude` isn't on your PATH. If the sidebar crashes it restarts itself and logs to `~/.local/state/deckrail/sidebar.log`.
 
 `doctor` also lists the Option keys in your settings. It reports every check even if one fails, and exits 1 when a problem is found (0 otherwise). A missing config is normal on first run; invalid JSON or ignored settings are reported without renaming or repairing the file. A non-empty sidebar crash log is reported with its path, not its potentially sensitive contents. Both paths honor `XDG_CONFIG_HOME` / `XDG_STATE_HOME` when set.
+
+On macOS only, `doctor` also checks whether Option acts as Meta in Terminal or iTerm2 (reading preferences only, never changing them). It checks `TERM_PROGRAM`, falling back to `LC_TERMINAL` inside tmux. When it's off, the line is `FAIL` and names the exact setting to turn on (as above). For another terminal, or when a profile can't be read (`unknown`), it prints a neutral `INFO` line and still exits 0. On Linux and Windows this check doesn't appear.
 
 ## How it works
 

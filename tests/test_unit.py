@@ -4,7 +4,9 @@ import io
 import json
 import ntpath
 import os
+import plistlib
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -992,6 +994,11 @@ class Doctor(unittest.TestCase):
         })
         env.start()
         self.addCleanup(env.stop)
+        if sys.platform == "darwin":
+            # Keep the mac-only Option key check out of the platform-independent tests below.
+            platform = mock.patch.object(sys, "platform", "linux")
+            platform.start()
+            self.addCleanup(platform.stop)
 
     def run_doctor(self, version="tmux 3.4", exit_code=0):
         out = io.StringIO()
@@ -1094,6 +1101,213 @@ class Doctor(unittest.TestCase):
         self.assertIn("FAIL sidebar.log:", out)
         self.assertTrue(os.path.isdir(self.config))
         self.assertTrue(os.path.isdir(self.log))
+
+    def run_mac_doctor(self, term_program="Apple_Terminal", lc_terminal="", domains=None,
+                      defaults_rc=0, defaults_exc=None):
+        """Run doctor as on macOS with fake preferences only (never the real machine's)."""
+        domains = domains or {}
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            self.assertEqual(args[:2], ["defaults", "export"])
+            self.assertEqual(args[3], "-")  # stdout only; doctor must never write defaults
+            domain = args[2]
+            if defaults_exc is not None:
+                raise defaults_exc
+            if defaults_rc or domain not in domains:
+                return mock.Mock(returncode=defaults_rc or 1, stdout=b"")
+            value = domains[domain]
+            return mock.Mock(returncode=0, stdout=value if isinstance(value, bytes) else plistlib.dumps(value))
+
+        def fake_which(name, *args, **kwargs):
+            if name == "tmux":
+                return os.path.join(self.bin, "tmux" + self.exe)
+            if name == claude.executable():
+                return os.path.join(self.bin, "claude" + self.exe)
+            return None
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+             mock.patch.object(sys, "platform", "darwin"), \
+             mock.patch.dict(os.environ, {"TERM_PROGRAM": term_program, "LC_TERMINAL": lc_terminal}), \
+             mock.patch.object(shutil, "which", side_effect=fake_which), \
+             mock.patch.object(tmux, "run", return_value=mock.Mock(stdout="tmux 3.4", returncode=0)), \
+             mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch.object(cli, "Settings", side_effect=AssertionError("no Settings")), \
+             mock.patch.object(cli, "start", side_effect=AssertionError("no start")):
+            status = cli.main(["doctor"])
+        self.assertEqual(len(out.getvalue().splitlines()), 6, out.getvalue())
+        return status, out.getvalue(), calls
+
+    def write_pref_plist(self, domain, data):
+        folder = os.path.join(self.home, "Library", "Preferences")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, domain + ".plist"), "wb") as f:
+            f.write(data if isinstance(data, bytes) else plistlib.dumps(data))
+
+    @staticmethod
+    def terminal_defaults(use_meta, profile="Basic"):
+        profile_dict = {} if use_meta is None else {"useOptionAsMetaKey": use_meta}
+        return {"Default Window Settings": profile, "Window Settings": {profile: profile_dict}}
+
+    @staticmethod
+    def iterm_defaults(sends, name="Default", guid="GUID-1"):
+        profile = {"Guid": guid, "Name": name}
+        if sends is not None:
+            profile["Option Key Sends"] = sends
+        return {"Default Bookmark Guid": guid, "New Bookmarks": [profile]}
+
+    def test_terminal_option_meta_on_and_off(self):
+        status, out, calls = self.run_mac_doctor(domains={
+            "com.apple.Terminal": self.terminal_defaults(True)})
+        self.assertEqual(status, 0)
+        self.assertIn("OK Option key:", out)
+        self.assertIn("Basic", out)
+        self.assertEqual(calls, [["defaults", "export", "com.apple.Terminal", "-"]])
+
+        status, out, _ = self.run_mac_doctor(domains={
+            "com.apple.Terminal": self.terminal_defaults(False)})
+        self.assertEqual(status, 1)
+        self.assertIn('FAIL Option key:', out)
+        self.assertIn('Settings > Profiles > Keyboard > "Use Option as Meta key"', out)
+
+    def test_terminal_missing_key_is_off_by_default(self):
+        status, out, _ = self.run_mac_doctor(domains={
+            "com.apple.Terminal": self.terminal_defaults(None)})
+        self.assertEqual(status, 1)
+        self.assertIn("FAIL Option key: off in Terminal", out)
+
+    def test_terminal_missing_profile_or_unreadable_settings_is_unknown_not_failure(self):
+        wrong_name = self.terminal_defaults(True, profile="Basic")
+        wrong_name["Default Window Settings"] = "Missing"
+        for domains in (
+                {"com.apple.Terminal": wrong_name},  # default names a profile that isn't there
+                {"com.apple.Terminal": {}},
+                {"com.apple.Terminal": b"not a plist"},
+        ):
+            with self.subTest(domains=domains):
+                status, out, _ = self.run_mac_doctor(domains=domains)
+                self.assertEqual(status, 0, out)
+                self.assertIn("INFO Option key: unknown", out)
+                self.assertNotIn("FAIL Option key", out)
+
+        # No defaults and no plist file on disk at all (defaults fails, file open fails).
+        status, out, _ = self.run_mac_doctor(defaults_exc=OSError("defaults missing"))
+        self.assertEqual(status, 0)
+        self.assertIn("INFO Option key: unknown", out)
+
+    def test_unreadable_default_profile_value_type_is_unknown(self):
+        prefs = self.terminal_defaults(True)
+        prefs["Window Settings"]["Basic"]["useOptionAsMetaKey"] = "yes"
+        status, out, _ = self.run_mac_doctor(domains={"com.apple.Terminal": prefs})
+        self.assertEqual(status, 0)
+        self.assertIn("INFO Option key: unknown", out)
+
+    def test_plist_file_fallback_when_defaults_fails(self):
+        self.write_pref_plist("com.apple.Terminal", self.terminal_defaults(True))
+        status, out, _ = self.run_mac_doctor(defaults_rc=1)
+        self.assertEqual(status, 0)
+        self.assertIn("OK Option key: on in Terminal", out)
+
+        # Binary plists (as macOS writes them on disk) also load.
+        self.write_pref_plist("com.apple.Terminal",
+                              plistlib.dumps(self.terminal_defaults(True), fmt=plistlib.FMT_BINARY))
+        status, out, _ = self.run_mac_doctor(defaults_exc=OSError("no defaults"))
+        self.assertEqual(status, 0)
+        self.assertIn("OK Option key: on in Terminal", out)
+
+        # A corrupt plist file on disk is unknown, not a failure.
+        self.write_pref_plist("com.apple.Terminal", b"<plist>broken")
+        status, out, _ = self.run_mac_doctor(defaults_rc=1)
+        self.assertEqual(status, 0)
+        self.assertIn("INFO Option key: unknown", out)
+
+        # A directory where the plist file would be cannot be read as a file.
+        folder = os.path.join(self.home, "Library", "Preferences", "com.googlecode.iterm2.plist")
+        os.makedirs(folder)
+        status, out, _ = self.run_mac_doctor(term_program="iTerm.app", defaults_exc=OSError("no defaults"))
+        self.assertEqual(status, 0)
+        self.assertIn("INFO Option key: unknown", out)
+
+    def test_iterm2_on_off_meta_and_missing_key(self):
+        status, out, calls = self.run_mac_doctor(term_program="iTerm.app", domains={
+            "com.googlecode.iterm2": self.iterm_defaults(2)})
+        self.assertEqual(status, 0)
+        self.assertIn("OK Option key: on in iTerm2", out)
+        self.assertEqual(calls, [["defaults", "export", "com.googlecode.iterm2", "-"]])
+
+        # 0 = Normal, 1 = Meta (sets high bit, breaks Option+1); both need Esc+ (2).
+        for sends in (0, 1, None):
+            with self.subTest(sends=sends):
+                status, out, _ = self.run_mac_doctor(term_program="iTerm.app", domains={
+                    "com.googlecode.iterm2": self.iterm_defaults(sends)})
+                self.assertEqual(status, 1)
+                self.assertIn('FAIL Option key: off in iTerm2', out)
+                self.assertIn('Settings > Profiles > Keys', out)
+                self.assertIn('"Esc+"', out)
+
+    def test_iterm2_missing_profile_or_unreadable_plist_is_unknown(self):
+        prefs = self.iterm_defaults(2)
+        prefs["Default Bookmark Guid"] = "MISSING"
+        status, out, _ = self.run_mac_doctor(term_program="iTerm.app", domains={
+            "com.googlecode.iterm2": prefs})
+        self.assertEqual(status, 0)
+        self.assertIn("INFO Option key: unknown", out)
+
+        prefs = self.iterm_defaults("Esc+")
+        status, out, _ = self.run_mac_doctor(term_program="iTerm.app", domains={
+            "com.googlecode.iterm2": prefs})
+        self.assertEqual(status, 0)
+        self.assertIn("INFO Option key: unknown", out)
+
+        # A non-dict top level or truncated binary plist is also unknown, never a crash.
+        for raw in (plistlib.dumps(["not", "a", "dict"]), b"bplist00\xd0\x00\x01"):
+            with self.subTest(raw=raw):
+                status, out, _ = self.run_mac_doctor(
+                    term_program="iTerm.app", domains={"com.googlecode.iterm2": raw})
+                self.assertEqual(status, 0)
+                self.assertIn("INFO Option key: unknown", out)
+
+    def test_inside_tmux_uses_lc_terminal_and_other_terminals_are_neutral(self):
+        status, out, _ = self.run_mac_doctor(
+            term_program="tmux", lc_terminal="iTerm2",
+            domains={"com.googlecode.iterm2": self.iterm_defaults(2)})
+        self.assertEqual(status, 0)
+        self.assertIn("OK Option key: on in iTerm2", out)
+
+        status, out, _ = self.run_mac_doctor(
+            term_program="tmux", lc_terminal="Apple_Terminal",
+            domains={"com.apple.Terminal": self.terminal_defaults(False)})
+        self.assertEqual(status, 1)
+        self.assertIn("FAIL Option key: off in Terminal", out)
+
+        for term_program, lc_terminal in (("vscode", ""), ("tmux", ""), ("WezTerm", "")):
+            with self.subTest(term_program=term_program, lc_terminal=lc_terminal):
+                status, out, calls = self.run_mac_doctor(term_program=term_program, lc_terminal=lc_terminal)
+                self.assertEqual(status, 0)
+                self.assertIn("INFO Option key: not checked for this terminal", out)
+                self.assertIn("README", out)
+                self.assertEqual(calls, [])  # no settings read at all
+
+    def test_check_absent_off_macos(self):
+        def fake_which(name, *args, **kwargs):
+            base = os.path.basename(name)
+            if base in ("tmux", "tmux.exe"):
+                return os.path.join(self.bin, "tmux" + self.exe)
+            if base in ("claude", "claude.exe"):
+                return os.path.join(self.bin, "claude" + self.exe)
+            return None
+
+        for platform in ("linux", "win32"):
+            with self.subTest(platform=platform):
+                with mock.patch.object(sys, "platform", platform), \
+                     mock.patch.object(shutil, "which", side_effect=fake_which), \
+                     mock.patch.object(cli, "option_key_check",
+                                       side_effect=AssertionError("must not run off macOS")):
+                    status, out = self.run_doctor()
+                self.assertEqual(status, 0)
+                self.assertNotIn("Option key", out)
 
 
 class Sessions(unittest.TestCase):
