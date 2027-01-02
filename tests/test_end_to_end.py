@@ -729,8 +729,8 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: len(ui_panes()) == 3, "reopened split pane")
         self.focus_sidebar()
         d.type("v")
-        d.wait(lambda: len(ui_panes()) == 2, "closed split pane")
-        self.assertFalse(has_split())
+        # The pane goes first, and its session a moment later.
+        d.wait(lambda: len(ui_panes()) == 2 and not has_split(), "closed split pane")
         self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 2)
 
 
