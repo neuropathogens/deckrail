@@ -41,6 +41,17 @@ STARRED = "Starred"
 BUILT_IN = ["Sessions", "Shells", "Background", "Other windows"]
 
 
+def notification_kind(before, after, visible, terminal_focused):
+    """Return True for attention, False for completion, or None for silence."""
+    if before is None or (visible and terminal_focused is not False):
+        return None
+    if after in NEEDS_YOU and before not in NEEDS_YOU:
+        return True
+    if before in WORKING and after in ("idle", "exited"):
+        return False
+    return None
+
+
 def shortcut_rows(rows, keys):
     """Lines that show the Option keys in use. Shortcuts that are off are left out."""
     lines = ("  ".join(text.replace("KEY", keys[name]) for name, text in row if keys[name] != "off") for row in rows)
@@ -370,14 +381,14 @@ class Deck:
                        if r["status"] == self.last.get(r["key"]) else now)
             for r in rows if r["status"] in NEEDS_YOU
         }
+        terminal_focused = tmux.client_focused() if self.settings["notifications"] else None
         for r in rows:
             before = self.last.get(r["key"])
             visible = r["active"] or r.get("split")
-            if self.settings["notifications"] and not visible and before is not None:
-                if r["status"] in NEEDS_YOU and before not in NEEDS_YOU:
-                    notify(r["name"], True)
-                elif before in WORKING and r["status"] in ("idle", "exited"):
-                    notify(r["name"], False)
+            if self.settings["notifications"]:
+                kind = notification_kind(before, r["status"], visible, terminal_focused)
+                if kind is not None:
+                    notify(r["name"], kind)
             if before in WORKING and r["status"] not in WORKING and not visible:
                 self.unread.add(r["key"])
             if (visible or r["status"] in WORKING) and r["key"] not in self.manual_unread:
