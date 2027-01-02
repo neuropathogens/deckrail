@@ -283,6 +283,7 @@ class BringingIn(unittest.TestCase):
         for target, name, new in (
                 (claude, "WINDOWS", self.WINDOWS), (tmux, "WINDOWS", self.WINDOWS),
                 (tmux, "SCOPE", "-w"), (tmux, "ui", mock.Mock()), (tmux, "sessions", self.sessions),
+                (tmux, "split_pane_id", lambda: ""),
                 (claude, "live_sessions", lambda processes: {pid: dict(s) for pid, s in self.live.items()}),
                 (claude, "started", lambda pid: self.born), (claude, "ended", lambda s: self.PID not in self.live),
                 (claude.os, "kill", self.kill), (windows, "parents", lambda: {}),
@@ -1179,7 +1180,7 @@ class Rows(unittest.TestCase):
             self.deck.key(key)
         with mock.patch.object(tmux, "sessions") as sessions:
             self.deck.key("\n")
-        sessions.assert_called_once_with("select-window", "-t", "@2")
+        sessions.assert_called_once_with("select-window", "-t", "main:@2")
         self.ui.assert_called_with("select-pane", "-t", "deck:0.1")
         self.assertFalse(self.deck.searching)
 
@@ -2978,6 +2979,208 @@ class RecentFolders(unittest.TestCase):
         with mock.patch.object(deck, "open_window") as open_window:
             deck.key("f")
         open_window.assert_not_called()
+
+
+class SplitViewTests(unittest.TestCase):
+    def setUp(self):
+        self.deck = sidebar.Deck(mock.Mock())
+        self.row1 = dict(key="@1", win="@1", name="api", status="idle", active=True, split=False, section="Sessions")
+        self.row2 = dict(key="@2", win="@2", name="app", status="idle", active=False, split=False, section="Sessions")
+
+    def test_min_split_width_and_target_session(self):
+        self.assertEqual(tmux.min_split_width(30), 120)
+        self.assertEqual(tmux.target_session(False, "2"), "main")
+        self.assertEqual(tmux.target_session(True, "1"), "main")
+        self.assertEqual(tmux.target_session(True, "2"), "main-split")
+
+    def test_windows_disables_split_with_message(self):
+        with mock.patch.object(tmux, "WINDOWS", True), mock.patch.object(tmux, "sessions") as sess:
+            self.deck.toggle_split(self.row2)
+        self.assertIn("Windows", self.deck.msg)
+        sess.assert_not_called()
+
+    def test_narrow_window_refuses_split(self):
+        with mock.patch.object(tmux, "WINDOWS", False), \
+                mock.patch.object(tmux, "split_pane_id", return_value=""), \
+                mock.patch.object(tmux, "split_window_id", return_value=""), \
+                mock.patch.object(tmux, "ui", return_value=mock.Mock(returncode=0, stdout="100\n")), \
+                mock.patch.object(tmux, "sessions") as sess:
+            self.deck.toggle_split(self.row2)
+        self.assertIn("narrow", self.deck.msg)
+        self.assertIsNone(self.deck.split_active)
+        sess.assert_not_called()
+
+    def test_open_and_close_split_uses_grouped_session_without_killing_windows(self):
+        sess_calls = []
+        ui_calls = []
+
+        def fake_sessions(*args):
+            sess_calls.append(args)
+            if args[:2] == ("has-session", "-t"):
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        def fake_ui(*args):
+            ui_calls.append(args)
+            if args[0] == "display":
+                return mock.Mock(returncode=0, stdout="160\n", stderr="")
+            if args[0] == "split-window":
+                return mock.Mock(returncode=0, stdout="%7\n", stderr="")
+            if args[:2] == ("show", "-v") and "@split_pane" in args:
+                return mock.Mock(returncode=0, stdout="%7\n", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(tmux, "WINDOWS", False), \
+                mock.patch.object(tmux, "split_pane_id", return_value=""), \
+                mock.patch.object(tmux, "split_window_id", return_value=""), \
+                mock.patch.object(tmux, "sessions", side_effect=fake_sessions), \
+                mock.patch.object(tmux, "ui", side_effect=fake_ui), \
+                mock.patch.object(self.deck, "cwd", return_value="/tmp"), \
+                mock.patch.object(self.deck, "resize"):
+            self.deck.toggle_split(self.row2)
+
+        self.assertEqual(self.deck.split_active, "@2")
+        self.assertIn(("new-session", "-d", "-t", "main", "-s", "main-split"), sess_calls)
+        self.assertIn(("select-window", "-t", "main-split:@2"), sess_calls)
+        self.assertIn(("set", "-t", "deck", "@split_pane", "%7"), ui_calls)
+        self.assertIn(("set", "-t", "deck", "@last_session_pane", "2"), ui_calls)
+
+        sess_calls.clear()
+        ui_calls.clear()
+        with mock.patch.object(tmux, "WINDOWS", False), \
+                mock.patch.object(tmux, "split_pane_id", return_value="%7"), \
+                mock.patch.object(tmux, "split_window_id", return_value="@2"), \
+                mock.patch.object(tmux, "sessions", side_effect=fake_sessions), \
+                mock.patch.object(tmux, "ui", side_effect=fake_ui):
+            self.deck.toggle_split(self.row2)
+
+        self.assertIsNone(self.deck.split_active)
+        self.assertIn(("kill-pane", "-t", "%7"), ui_calls)
+        self.assertIn(("kill-session", "-t", "main-split"), sess_calls)
+        self.assertFalse(any(c[0] in ("kill-window", "kill-server") for c in sess_calls))
+
+    def test_activate_targets_last_used_pane_session(self):
+        self.deck.split_active = "@2"
+        with mock.patch.object(tmux, "sessions") as sess, \
+                mock.patch.object(tmux, "ui") as ui, \
+                mock.patch.object(self.deck, "last_session_pane", return_value="2"):
+            self.deck.activate(self.row1)
+            sess.assert_called_once_with("select-window", "-t", "main-split:@1")
+            ui.assert_called_once_with("select-pane", "-t", "deck:0.2")
+
+        with mock.patch.object(tmux, "sessions") as sess, \
+                mock.patch.object(tmux, "ui") as ui, \
+                mock.patch.object(self.deck, "last_session_pane", return_value="1"):
+            self.deck.activate(self.row1)
+            sess.assert_called_once_with("select-window", "-t", "main:@1")
+            ui.assert_called_once_with("select-pane", "-t", "deck:0.1")
+
+    def test_open_window_targets_last_used_pane_session(self):
+        self.deck.split_active = "@2"
+        with mock.patch.object(tmux, "sessions", return_value=mock.Mock(returncode=0, stdout="@3\n")) as sess, \
+                mock.patch.object(tmux, "ui") as ui, \
+                mock.patch.object(self.deck, "cwd", return_value="/tmp"), \
+                mock.patch.object(self.deck, "last_session_pane", return_value="2"):
+            self.deck.open_window(["fake"])
+        self.assertEqual(sess.call_args_list[0].args[:3], ("new-window", "-t", "main-split:"))
+        self.assertEqual(self.deck.split_active, "@3")
+        ui.assert_called_once_with("select-pane", "-t", "deck:0.2")
+
+    def test_dead_split_pane_is_cleaned_up_and_refresh_skips_session_check_when_closed(self):
+        ui_calls = []
+
+        def fake_ui(*args):
+            ui_calls.append(args)
+            if args[:2] == ("show", "-v") and "@split_pane" in args:
+                return mock.Mock(returncode=0, stdout="%9\n", stderr="")
+            if args[0] == "list-panes":
+                return mock.Mock(returncode=0, stdout="%0\n%1\n", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(tmux, "WINDOWS", False), \
+                mock.patch.object(tmux, "ui", side_effect=fake_ui), \
+                mock.patch.object(tmux, "sessions") as sess:
+            self.assertEqual(tmux.split_pane_id(), "")
+        sess.assert_called_once_with("kill-session", "-t", "main-split")
+        self.assertIn(("set", "-u", "-t", "deck", "@split_pane"), ui_calls)
+        self.assertIn(("set", "-t", "deck", "@last_session_pane", "1"), ui_calls)
+
+        # When no split pane is open, refresh() must not call split_window_id() / has-session.
+        with mock.patch.object(claude, "discover", return_value=([], [])), \
+                mock.patch.object(tmux, "split_pane_id", return_value=""), \
+                mock.patch.object(tmux, "split_window_id") as sw, \
+                mock.patch.object(self.deck, "update_title"):
+            self.deck.refresh()
+        sw.assert_not_called()
+
+    def test_refresh_marks_split_window_visible_and_loud(self):
+        attached = [
+            dict(win="@1", active=True, dead=False, kind="claude", job="", star=False, custom="", mark="", note="", name="api", session=None),
+            dict(win="@2", active=False, dead=False, kind="claude", job="", star=False, custom="", mark="", note="", name="app", session=None),
+        ]
+        with mock.patch.object(claude, "discover", return_value=(attached, [])), \
+                mock.patch.object(tmux, "split_pane_id", return_value="%7"), \
+                mock.patch.object(tmux, "split_window_id", return_value="@2"), \
+                mock.patch.object(restore, "save", return_value=False), \
+                mock.patch.object(self.deck, "update_title"):
+            self.deck.refresh()
+
+        by_win = {r["win"]: r for r in self.deck.rows}
+        self.assertTrue(by_win["@1"]["active"])
+        self.assertFalse(by_win["@1"]["split"])
+        self.assertFalse(by_win["@2"]["active"])
+        self.assertTrue(by_win["@2"]["split"])
+        self.assertTrue(self.deck.loud(by_win["@2"]))
+
+    def test_split_pane_attaches_once_and_reload_and_stop_handle_split(self):
+        with mock.patch.object(tmux, "WINDOWS", False), \
+                mock.patch.object(tmux, "sessions", return_value=mock.Mock(returncode=0)), \
+                mock.patch.object(cli.subprocess, "call", return_value=0) as call:
+            self.assertEqual(cli.split_pane(), 0)
+            call.assert_called_once()
+            self.assertEqual(call.call_args.args[0][-3:], ["attach", "-t", "main-split"])
+
+        with mock.patch.object(cli.tmux, "WINDOWS", False), \
+                mock.patch.object(cli.tmux, "ui") as ui, \
+                mock.patch.object(cli.tmux, "sessions") as sess:
+            cli.reload()
+            ui.assert_called_once_with("kill-server")
+            sess.assert_called_once_with("kill-session", "-t", "main-split")
+
+        with mock.patch.object(cli.tmux, "sessions") as sess, \
+                mock.patch.object(cli.tmux, "ui"), \
+                mock.patch.object(restore, "save"), \
+                mock.patch("builtins.input", return_value="n") as ask:
+            sess.return_value = mock.Mock(stdout="@1\n@2\n")
+            self.assertEqual(cli.stop(False), 1)
+            sess.assert_called_once_with("list-windows", "-t", "main")
+            self.assertIn("2 open sessions", ask.call_args.args[0])
+
+    def test_hints_keep_rename_and_help_keeps_resume_and_split(self):
+        self.assertIn("e rename", sidebar.HINTS[2])
+        help_text = " ".join(line for _, lines in sidebar.HELP for line in lines)
+        self.assertIn("r resume", help_text)
+        self.assertIn("v split", help_text)
+
+    def test_shift_and_drop_keep_both_grouped_view_windows(self):
+        self.deck.rows = [self.row1, self.row2]
+        self.deck.active = "@1"
+        self.deck.split_active = "@2"
+        with mock.patch.object(tmux, "sessions") as sess:
+            self.deck.shift(self.row2, -1)
+        self.assertEqual(sess.call_args_list, [
+            mock.call("swap-window", "-d", "-s", "@2", "-t", "@1"),
+            mock.call("select-window", "-t", "main:@1"),
+            mock.call("select-window", "-t", "main-split:@2"),
+        ])
+
+        with mock.patch.object(tmux, "sessions") as sess:
+            self.deck.drop(self.row2, self.row1)
+        self.assertEqual(sess.call_args_list, [
+            mock.call("swap-window", "-d", "-s", "@2", "-t", "@1"),
+            mock.call("select-window", "-t", "main:@1"),
+            mock.call("select-window", "-t", "main-split:@2"),
+        ])
 
 
 class SaveConversationTests(unittest.TestCase):

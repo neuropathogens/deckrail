@@ -79,6 +79,7 @@ In the sidebar:
 | `N` | new session with a model and permissions you choose, just for that one |
 | `d` | new session in the selected session's folder |
 | `b` | branch: open a copy of the selected conversation, leaving the original running |
+| `v` | open the selected session side by side, switch the second view, or press again on it to close (sessions keep running) |
 | `S` | save the selected conversation as a Markdown file |
 | `r` | resume an earlier session |
 | `i` | bring in a session from **Other windows** |
