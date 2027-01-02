@@ -240,7 +240,13 @@ def go(name):
 
 def status(as_json=False, count=False):
     """List running sessions without opening the sidebar or changing any files."""
-    attached, extra = claude.discover(claude.Processes())
+    try:
+        attached, extra = claude.discover(claude.Processes())
+    except OSError as exc:
+        if not count:
+            raise
+        print("Could not read session status: %s" % exc, file=sys.stderr)
+        return 2
     items = [
         {"name": str(w["name"]), "status": str(w["session"].get("status") or "unknown")}
         for w in attached
@@ -327,7 +333,7 @@ def main(argv=None):
     bad = tmux.problem()
     if bad:
         print(bad, file=sys.stderr)
-        return 1
+        return 2 if args.command == "status" and args.count else 1
     if args.command == "status":
         return status(args.json, args.count)
     if args.command == "go":
