@@ -1058,12 +1058,13 @@ class Doctor(unittest.TestCase):
                 self.assertEqual(calls, [])  # no settings read at all
 
     def test_check_absent_off_macos(self):
-        real_which = shutil.which
-
         def fake_which(name, *args, **kwargs):
-            if os.path.basename(name) == "tmux":
+            base = os.path.basename(name)
+            if base in ("tmux", "tmux.exe"):
                 return os.path.join(self.bin, "tmux" + self.exe)
-            return real_which(name, *args, **kwargs)
+            if base in ("claude", "claude.exe"):
+                return os.path.join(self.bin, "claude" + self.exe)
+            return None
 
         for platform in ("linux", "win32"):
             with self.subTest(platform=platform):
