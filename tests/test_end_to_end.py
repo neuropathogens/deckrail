@@ -81,6 +81,7 @@ class Driver:
             what, "" if WINDOWS else self.proc.poll(), self.output[-1500 if WINDOWS else -300:], self.sidebar(), extra))
 
     def close(self):
+        self.tmux("other", "kill-server")
         self.tmux("ui", "kill-server")
         self.tmux("s", "kill-server")
         self.proc.wait(10)
@@ -146,7 +147,7 @@ class WindowsDriver(Driver):
         return int(code())
 
     def close(self):
-        for layer in ("outer", "ui", "s"):
+        for layer in ("other", "outer", "ui", "s"):
             self.tmux(layer, "kill-server")
         shutil.rmtree(self.home, ignore_errors=True)
 
@@ -279,6 +280,77 @@ class EndToEnd(unittest.TestCase):
         d.type("b")
         d.wait(lambda: "Shells can't be branched" in d.sidebar(), "the message")
         self.assertEqual(len(windows()), 3)
+
+    def test_bringing_in_a_session_from_another_window(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        folder = os.path.join(d.home, "web")
+        os.mkdir(folder)
+        fake = os.path.join(d.home, "fake_claude.cmd") if WINDOWS else os.path.join(TESTS, "fake-claude")
+        # Any other terminal window: here, a tmux server that isn't deckrail's.
+        d.tmux("other", "new-session", "-d", "-s", "other", "-c", folder, *(["--", fake] if WINDOWS else [fake]))
+
+        def outside():
+            for path in glob.glob(os.path.join(glob.escape(d.home), ".claude", "sessions", "*.json")):
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        s = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                if s["name"] == "web":
+                    return s
+
+        d.wait(lambda: "Other windows" in d.sidebar() and "○ web" in d.sidebar(), "the session in the other window")
+        sid = outside()["sessionId"]
+        saved = os.path.join(d.home, ".claude", "projects", "web")
+        os.makedirs(saved)
+        with open(os.path.join(saved, sid + ".jsonl"), "w"):
+            pass
+
+        def windows():
+            return d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}").split()
+
+        def other():
+            return "args=" in d.tmux("other", "capture-pane", "-p", "-t", "other")
+
+        d.tmux("other", "send-keys", "-t", "other", "busy", "Enter")
+        d.wait(lambda: outside()["status"] == "busy", "it to work")
+        self.focus_sidebar()
+        d.type("jj")                         # past the section's name
+        d.type("i")
+        d.wait(lambda: "It's still working" in d.sidebar(), "the reason")
+        self.assertEqual((len(windows()), other()), (1, True))
+
+        d.tmux("other", "send-keys", "-t", "other", "idle", "Enter")
+        d.wait(lambda: "○ web" in d.sidebar() or "● web" in d.sidebar(), "it to be idle")
+        d.type("i")
+        if WINDOWS:
+            d.wait(lambda: "Esc cancels" in d.sidebar(), "the request to close it")
+            d.type("\x1b")
+            d.wait(lambda: "Cancelled" in d.sidebar(), "the cancelled wait")
+            d.type("i")
+            d.wait(lambda: "Esc cancels" in d.sidebar(), "the request again")
+            d.type("\x1bs")
+            d.wait(lambda: "You left the" in d.sidebar(), "the wait to stop on leaving the sidebar")
+            self.focus_sidebar()
+            d.type("jj")                     # the cursor went back to the open session
+            d.type("i")
+            d.wait(lambda: "Esc cancels" in d.sidebar(), "the last request")
+            self.assertEqual((len(windows()), other()), (1, True))
+            d.tmux("other", "kill-server")   # the user closes it
+        else:
+            d.wait(lambda: "open here? y/n" in d.sidebar(), "the question")
+            d.type("n\n")
+            d.wait(lambda: "open here? y/n" not in d.sidebar(), "the list again")
+            time.sleep(1.5)
+            self.assertEqual((len(windows()), other()), (1, True))
+            d.type("iy\n")
+        d.wait(lambda: len(windows()) == 2, "the session to open here")
+        d.wait(lambda: "--resume " + sid in d.tmux("s", "capture-pane", "-p", "-J", "-t", windows()[1]), "the same conversation")
+        self.assertFalse(other())
+        d.wait(lambda: "Other windows" not in d.sidebar() and "web" in d.sidebar(), "one row, now with the others")
+        d.wait(lambda: outside() and outside()["cwd"] == folder, "the same folder")
+        self.assertEqual(d.tmux("s", "display", "-p", "-t", windows()[1], "#{@label}").strip(), "web")
 
     def test_choosing_options_for_one_session(self):
         d = self.d

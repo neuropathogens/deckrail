@@ -4,6 +4,7 @@ import locale
 import os
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import unicodedata
@@ -21,6 +22,9 @@ SEP = claude.SEP
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SHORTCUTS = "123456789n/"
 ESCAPE_TIMEOUT = 25
+END_TIMEOUT = 10        # seconds another window's session gets to end
+CLOSE_TIMEOUT = 300     # seconds to close it by hand, where deckrail can't end it
+RESUME_TIMEOUT = 30     # seconds to watch whether the conversation opens here
 MARK_COLORS = {
     "red": (196, 1),
     "orange": (208, 3),
@@ -40,9 +44,9 @@ HELP = [
         "⌥1-9 switch session", "⌥n new  ⌥/ find", "⌥s   toggle focus",
     ]),
     ("Sidebar", [
-        "↑/k ↓/j select  w next", "Enter open  b copy", "Space select/toggle",
-        "1-9 switch  r resume", "n new  d same  f pick", "N pick model  s shell",
-        "e name x close t note", "* star  u mark unread", "m section  c mark",
+        "↑/k ↓/j select  w next", "Enter open  1-9 switch", "Space select/toggle",
+        "b copy c mark r resume", "n new  d same  f pick", "N pick model  s shell",
+        "e name x close t note", "* star  u mark unread", "m section  i bring in",
         "J/K move down/up", "Esc clear / to session", ", settings   / search",
         "q quit   S save .md",
     ]),
@@ -267,6 +271,7 @@ class Deck:
         self.nav = []           # what the cursor moves over: section headers and visible rows
         self.hit = {}           # screen y -> item
         self.cursor = None      # key of the highlighted item
+        self.bringing = None    # the session that is being brought in from another window
         self.press = None       # (key, screen y) of the session the mouse button is held on
         self.focused = False
         self.unread = set()
@@ -320,7 +325,7 @@ class Deck:
             s = e["session"]
             row = dict(key="p%d" % s["pid"], win=None, name=e["name"], mark="",
                        status=s.get("status", ""), active=False, cwd=s.get("cwd"), sid=s.get("sessionId"),
-                       section=e["section"])
+                       pid=s["pid"], section=e["section"])
             if self.settings["branch"]:
                 row["branch"] = self.git_branch(s.get("cwd"))
             if "tty" in e:
@@ -451,6 +456,7 @@ class Deck:
             tmux.sessions("set", tmux.SCOPE, "-t", win, "@job", job)
         self.cursor = win
         self.to_main()
+        return win
 
     def new(self, cwd=None, **options):
         if cwd and os.path.isdir(cwd):
@@ -506,6 +512,100 @@ class Deck:
         if not claude.write_private_file(target, md):
             return self.say("Could not save file")
         self.say("Saved to " + short_path(target))
+
+    # ---- bringing in a session from another window ------------------------
+    def bring(self, r):
+        """Move a conversation from another window to deckrail. It must never run in both."""
+        if self.waiting():
+            return self.say("One at a time")
+        if r["win"]:
+            return self.say("It's already open here")
+        if r["section"] != "Other windows":
+            return self.say("Press Enter to open it")
+        s = self.look(r["pid"])
+        problem = self.cannot_bring(s)
+        if problem:
+            return self.say(problem)
+        if not tmux.WINDOWS:
+            if not (self.ask("End it there, open here? y/n") or "").lower().startswith("y"):
+                return
+            # It may have started working, or ended, while the question was on screen.
+            before, s = s, self.look(r["pid"])
+            changed = s and any(s.get(k) != before.get(k) for k in ("sessionId", "startedAt"))
+            problem = "It changed, so it stays there" if changed else self.cannot_bring(s)
+            if problem:
+                return self.say(problem)
+            if not claude.end(s):
+                return self.say("Can't end it, so it stays there")
+        self.focused = True  # the key came from here; the next poll tells when that changes
+        self.bringing = {"session": s, "name": r["name"],
+                         "until": time.monotonic() + (CLOSE_TIMEOUT if tmux.WINDOWS else END_TIMEOUT)}
+
+    def look(self, pid):
+        """A session as it is right now, or None."""
+        return claude.live_sessions(claude.Processes()).get(pid)
+
+    def cannot_bring(self, s):
+        """Why a session has to stay in its window, or None."""
+        if s is None:
+            return "It isn't running any more"
+        status, cwd = s.get("status"), s.get("cwd")
+        if status in WORKING:
+            return "It's still working"
+        if status in NEEDS_YOU:
+            return "It's waiting for an answer"
+        if status != "idle":
+            return "It isn't idle"
+        if not isinstance(cwd, str) or not os.path.isdir(cwd):
+            return "No such folder"
+        if not claude.find_conversation(s.get("sessionId")):
+            return "Nothing to resume yet"
+        if not claude.same_process(s):
+            return "Can't tell if that's still its process"
+        return None
+
+    def waiting(self):
+        """Whether the other window's session still has to end."""
+        return self.bringing is not None and "win" not in self.bringing
+
+    def stop_bringing(self, text, back="To get it back"):
+        """Give up. Where the other session was asked to end, say how to get it back."""
+        s, self.bringing = self.bringing["session"], None
+        if not back:
+            return self.say(text, 6)
+        self.say("%s. %s, go to %s and run: claude --resume %s" % (text, back, short_path(s["cwd"]), s["sessionId"]), 60)
+
+    def keep_bringing(self):
+        """The next step, if it's time for it. Runs after every refresh."""
+        if self.bringing is None:
+            return
+        s, now = self.bringing["session"], time.monotonic()
+        if not self.waiting():
+            row = next((r for r in self.rows if r["win"] == self.bringing["win"]), None)
+            if row is None or row["status"] == "exited":
+                self.stop_bringing("It didn't open here")
+            elif row["sid"] or now > self.bringing["until"]:
+                self.bringing = None
+        elif claude.ended(s):
+            if any(x.get("sessionId") == s["sessionId"]
+                   for x in claude.live_sessions(claude.Processes()).values()):
+                return self.stop_bringing("It's open somewhere else too", back="")
+            win = os.path.isdir(s["cwd"]) and self.open_window(
+                claude.command(self.settings, "--resume", s["sessionId"]), cwd=s["cwd"])
+            if not win:
+                return self.stop_bringing("It didn't open here")
+            if s.get("name") and s.get("nameSource") != "derived":
+                tmux.sessions("set", tmux.SCOPE, "-t", win, "@label", self.bringing["name"])
+            self.bringing.update(win=win, until=now + RESUME_TIMEOUT)
+        elif now > self.bringing["until"]:
+            if tmux.WINDOWS:
+                self.stop_bringing("It's still open there, so deckrail stopped waiting", back="")
+            else:
+                self.stop_bringing("It hasn't ended, so it stays there", "If it ends later")
+        elif tmux.WINDOWS and (self.look(s["pid"]) or s).get("sessionId") != s["sessionId"]:
+            self.stop_bringing("There's another conversation in that window now", back="")
+        elif tmux.WINDOWS and not self.focused:  # Esc can't reach the sidebar from there
+            self.stop_bringing("You left the sidebar, so deckrail stopped waiting", back="")
 
     def option(self, r, name, value):
         """Set or, with an empty value, clear a tmux option that stays with the session."""
@@ -800,7 +900,7 @@ class Deck:
         elif r["section"] == "Background":
             self.open_window(tmux.program(claude.executable(), "attach", r["job"]), job=r["job"])
         else:
-            result = terminals.focus("/dev/" + r["tty"])
+            result = terminals.focus("/dev/" + r["tty"]) if r["tty"] else terminals.FocusResult.NOT_FOUND
             if result is terminals.FocusResult.TAB_SELECTED:
                 self.say("Tab found, switch to it")
             elif result is terminals.FocusResult.NOT_FOUND:
@@ -1046,7 +1146,7 @@ class Deck:
                 self.close_sessions(targets)
         elif r and "header" in r and c == "e":
             self.rename_section(r["header"])
-        elif r and "header" in r and isinstance(c, str) and c in "x*mdcbtS":
+        elif r and "header" in r and isinstance(c, str) and c in "x*mdcbtSi":
             self.say("Choose a session first")
         elif c in ("*", "m", "c", "t") and r:
             if not r["win"]:
@@ -1086,6 +1186,8 @@ class Deck:
             self.branch(r)
         elif c == "S" and r:
             self.save_conversation(r)
+        elif c == "i" and r:
+            self.bring(r)
         elif c == "r":
             self.open_window(claude.command(self.settings, "--resume"), kind="resume")
         elif c == "s":
@@ -1102,7 +1204,14 @@ class Deck:
                 return self.say("Close it in its window")
             self.close_sessions(r)
         elif c == "q":
+            if tmux.WINDOWS and self.waiting():  # nobody would expect it to open later
+                self.bringing = None
             tmux.detach()
+        elif c == "\x1b" and self.waiting():
+            if tmux.WINDOWS:
+                self.stop_bringing("Cancelled", back="")
+            else:
+                self.stop_bringing("It won't open here", "If it ends there")
         elif c == "\x1b" and self.selected:
             self.selected.clear()
         elif c in ("\x1b", "\t", curses.KEY_RIGHT):
@@ -1294,8 +1403,12 @@ class Deck:
             self.put(y, name_x, name, attr)
             self.put(y, w - 4, " " + num + " ", attr if item["active"] or attr == curses.A_REVERSE else self.c(1))
         base = h - len(help_rows)
-        if time.time() < self.msg_until:
-            self.put(base - 1, 0, self.fit(" " + self.msg, w - 1), self.c(3))
+        msg = self.msg if time.time() < self.msg_until else ""
+        if not msg and self.waiting():
+            msg = ("Close it in its window and it opens here" if tmux.WINDOWS else "Waiting for it to end") + ". Esc cancels"
+        wrapped = textwrap.wrap(msg, max(1, w - 2), break_on_hyphens=False)
+        for n, t in enumerate(wrapped):
+            self.put(base - len(wrapped) + n, 0, self.fit(" " + t, w - 1), self.c(3))
         for n, t in enumerate(help_rows):
             self.put(base + n, 0, self.fit(" " + t, w - 1), self.c(1))
         self.scr.refresh()
@@ -1339,6 +1452,7 @@ class Deck:
         while True:
             if time.time() - polled > 1:
                 self.refresh()
+                self.keep_bringing()
                 active, _, layout = tmux.ui("display", "-p", "-t", "deck:0.0",
                                             "#{pane_active} #{window_width} #{window_panes}").stdout.strip().partition(" ")
                 self.focused = active == "1"
