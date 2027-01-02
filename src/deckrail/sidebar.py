@@ -58,7 +58,7 @@ HELP = [
         "↑/k ↓/j select  w next", "Enter open  1-9 switch", "Space select/toggle",
         "b copy c mark r resume", "n new d same f pick", "N pick model  s shell",
         "e name x close t note", "* star  u mark unread", "m section  i bring in",
-        "J/K move  P saved", "Esc clear / to session", ", settings C copy",
+        "J/K move  P saved", "Esc clear  / search", ", settings  C copy",
         "q quit  S save v split",
     ]),
     ("Settings", [

@@ -61,10 +61,6 @@ The Windows version is new. It is tested automatically with a stand-in for Claud
 
 ## Keys
 
-Press `C` in the sidebar to copy the selected session's latest recorded
-assistant answer as Markdown. Tool and thinking blocks are excluded. The
-sidebar reports when no answer or clipboard helper is available.
-
 From anywhere:
 
 | Key | Action |
@@ -84,6 +80,7 @@ In the sidebar:
 | `P` | open saved starting points |
 | `d` | new session in the selected session's folder |
 | `b` | branch: open a copy of the selected conversation, leaving the original running |
+| `C` | copy the selected session's latest assistant answer |
 | `v` | open the selected session side by side, switch the second view, or press again on it to close (sessions keep running) |
 | `S` | save the selected conversation as a Markdown file |
 | `r` | resume an earlier session |

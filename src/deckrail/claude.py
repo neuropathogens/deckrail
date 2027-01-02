@@ -306,12 +306,17 @@ def read_conversation(path):
 
 
 def last_answer(turns):
-    """Return the most recent assistant text, excluding tool and thinking blocks."""
+    """Return the latest assistant answer after tool use, excluding tool blocks."""
     for role, blocks in reversed(turns):
         if role == "assistant":
-            texts = [text for kind, text in blocks if kind == "text"]
+            last_tool = max((i for i, (kind, _) in enumerate(blocks) if kind == "tool"), default=-1)
+            texts = [text for kind, text in blocks[last_tool + 1:] if kind == "text"]
             if texts:
                 return "\n\n".join(texts)
+            if last_tool >= 0:
+                prior = [text for kind, text in blocks[:last_tool] if kind == "text"]
+                if prior:
+                    return prior[-1]
     return ""
 
 
