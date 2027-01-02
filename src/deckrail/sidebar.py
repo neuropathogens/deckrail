@@ -314,8 +314,10 @@ class Deck:
                 elif win in self.remembered:
                     key, item = self.remembered[win]
                     snapshot[win] = (key, {"cwd": item["cwd"], "name": item["name"]})
-                if win in snapshot and w["note"]:
-                    snapshot[win][1]["note"] = w["note"]
+                if win in snapshot:  # what the person gave it, to be given back after a restart
+                    kept = {"note": w["note"], "star": w["star"], "section": w["custom"],
+                            "mark": w["mark"], "label": w["label"]}
+                    snapshot[win][1].update((k, v) for k, v in kept.items() if v)
             if self.settings["branch"] and s:
                 row["branch"] = self.git_branch(s.get("cwd"))
             rows.append(row)
@@ -595,7 +597,9 @@ class Deck:
             if not win:
                 return self.stop_bringing("It didn't open here")
             if s.get("name") and s.get("nameSource") != "derived":
-                tmux.sessions("set", tmux.SCOPE, "-t", win, "@label", self.bringing["name"])
+                # A name Claude Code chose is carried over for now, but not saved as the person's own.
+                option = "@label" if s.get("nameSource") == "user" else "@carried"
+                tmux.sessions("set", tmux.SCOPE, "-t", win, option, self.bringing["name"])
             self.bringing.update(win=win, until=now + RESUME_TIMEOUT)
         elif now > self.bringing["until"]:
             if tmux.WINDOWS:

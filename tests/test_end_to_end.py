@@ -168,12 +168,15 @@ class EndToEnd(unittest.TestCase):
         with open(session, "w") as f:
             json.dump(info, f)
         saved = os.path.join(d.home, ".config", "deckrail", "sessions.json")
+        given = {"star": "1", "section": "My work", "mark": "blue", "label": "backend"}
+        for name, value in given.items():
+            d.tmux("s", "set", "-w", "-t", "main:", "@" + name, value)
 
         def snapshot_updated():
             # The first refresh may have saved the original fake session ID.
             try:
                 with open(saved) as f:
-                    return json.load(f) == {"old-id": {"cwd": d.project, "name": "api"}}
+                    return json.load(f) == {"old-id": dict(given, cwd=d.project, name="backend", star=True)}
             except FileNotFoundError:
                 return False
 
@@ -187,10 +190,12 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: not d.tmux("ui", "list-sessions") and not d.tmux("s", "list-sessions"),
                "both servers to stop")
         d.open()
-        d.wait(lambda: b"Resume 'api' (old-id)" in d.output, "restore question")
+        d.wait(lambda: b"Resume 'backend' (old-id)" in d.output, "restore question")
         self.assertFalse(d.tmux("s", "list-windows"))
         d.type("y\n")
         d.wait(lambda: "--resume old-id" in d.tmux("s", "capture-pane", "-p"), "resume argument")
+        for name, value in given.items():
+            d.wait(lambda: d.tmux("s", "display", "-p", "-t", "main:", "#{@%s}" % name).strip() == value, name)
 
     def test_a_working_day(self):
         d = self.d

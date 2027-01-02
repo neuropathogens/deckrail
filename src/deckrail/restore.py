@@ -3,6 +3,7 @@ import json
 import os
 import re
 import tempfile
+import unicodedata
 
 from deckrail import claude, settings, tmux
 
@@ -24,6 +25,13 @@ def load():
             and isinstance(item, dict) and isinstance(item.get("name"), str)
             and isinstance(item.get("cwd"), str) and "\0" not in item["cwd"]
             and os.path.isabs(item["cwd"])}
+
+
+def usable(value):
+    """Whether a saved value can be set on a window. The file can be edited by anyone."""
+    # A line break or the separator would break the window list; surrogates can't be passed to tmux.
+    return (isinstance(value, str) and bool(value.strip()) and claude.SEP not in value
+            and not any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") for c in value))
 
 
 def save(snapshot):
@@ -73,6 +81,11 @@ def offer():
             tmux.load_common("s")
             tmux.sessions("set", "-s", "copy-command", tmux.copy_command())
             first = False
+        for option in ("section", "mark", "label"):
+            if usable(item.get(option)):
+                tmux.sessions("set", tmux.SCOPE, "-t", "main:", "@" + option, item[option])
+        if item.get("star") is True:
+            tmux.sessions("set", tmux.SCOPE, "-t", "main:", "@star", "1")
         note = item.get("note")
         if isinstance(note, str) and note:
-            tmux.sessions("set", tmux.SCOPE, "-t", "main:", "@note", note.encode("utf-8").hex())
+            tmux.sessions("set", tmux.SCOPE, "-t", "main:", "@note", note.encode("utf-8", "replace").hex())
