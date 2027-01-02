@@ -1,3 +1,4 @@
+from deckrail.settings import valid_starting_point
 """The sidebar: a Slack-style list of Claude Code sessions."""
 import html
 import locale
@@ -55,9 +56,9 @@ HELP = [
     ("Anywhere", shortcut_rows(SHORTCUT_HELP, DEFAULT_KEYS)),
     ("Sidebar", [
         "↑/k ↓/j select  w next", "Enter open  1-9 switch", "Space select/toggle",
-        "b copy c mark r resume", "n new  d same  f pick", "N pick model  s shell",
+        "b copy c mark r resume", "n new d same f pick", "N pick model  s shell",
         "e name x close t note", "* star  u mark unread", "m section  i bring in",
-        "J/K move down/up", "Esc clear / to session", ", settings   / search",
+        "J/K move  P saved", "Esc clear / to session", ", settings   / search",
         "q quit  S save v split",
     ]),
     ("Settings", [
@@ -277,6 +278,11 @@ class Deck:
         self.editing = None     # row number on the settings screen, or None
         self.options = None     # choices on the new session screen, or None
         self.option_row = 0     # row number on that screen
+        self.preset_open = False
+        self.preset_query = ""
+        self.preset_row = 0
+        self.preset_top = 0
+        self.preset_draft = None
         self.help_top = None    # first visible help row, or None when closed
         self.rows = []          # every session, in display order
         self.nav = []           # what the cursor moves over: section headers and visible rows
@@ -966,15 +972,26 @@ class Deck:
             self.change_option(-1)
         elif c in ("\n", "\r", curses.KEY_ENTER):
             options, self.options = self.options, None
-            self.new(**options)
+            if self.preset_draft is not None:
+                name, folder = self.preset_draft
+                self.preset_draft = None
+                self.save_starting_point(name, folder, **options)
+                self.preset_query = ""
+                self.preset_row = 0
+            else:
+                self.new(**options)
         elif c in ("\x1b", "q"):
             self.options = None
+            self.preset_draft = None
 
     def draw_options(self):
         rows = [("model", "Model", MODELS[self.options["model"]]),
                 ("permissions", "Permissions", PERMISSIONS[self.options["permissions"]][1])]
         keys = "Enter start  esc cancel" if self.plain_symbols() else "⏎ start  esc cancel"
-        self.draw_choices("New session", rows, self.option_row, self.options["permissions"],
+        title = "Save starting point" if self.preset_draft is not None else "New session"
+        if self.preset_draft is not None:
+            keys = "Enter save  esc cancel"
+        self.draw_choices(title, rows, self.option_row, self.options["permissions"],
                           "option", keys)
 
     def resize(self):
@@ -1111,6 +1128,170 @@ class Deck:
         finally:
             self.scr.timeout(250)
 
+    def starting_points_key(self, c):
+        matches = self.starting_point_matches(self.preset_query)
+        rows = [None] + [i for i, _ in matches]
+        self.preset_row = min(self.preset_row, len(rows) - 1)
+        index = rows[self.preset_row]
+
+        if c == "\x1b":
+            self.preset_open = False
+        elif c == curses.KEY_DOWN:
+            self.preset_row = min(self.preset_row + 1, len(rows) - 1)
+        elif c == curses.KEY_UP:
+            self.preset_row = max(0, self.preset_row - 1)
+        elif c in ("\n", "\r", curses.KEY_ENTER):
+            if index is None:
+                name = self.ask("Starting point name")
+                if not name:
+                    return
+                folder = self.pick_folder()
+                if not folder:
+                    return
+                folder = os.path.expanduser(folder)
+                if not os.path.isabs(folder):
+                    folder = os.path.join(self.cwd(), folder)
+                if not os.path.isdir(folder):
+                    return self.say("No such folder")
+                self.preset_draft = (name, folder)
+                self.choose_options()
+            elif self.start_starting_point(index):
+                self.preset_open = False
+        elif c == "\t" and index is not None:
+            item = self.raw_starting_points()[index]
+            name = self.ask("Rename starting point", item["name"])
+            if name and self.rename_starting_point(index, name):
+                self.preset_query = ""
+                self.preset_row = 0
+        elif c == "\x04" and index is not None:
+            answer = self.ask("Delete starting point? [y/N]")
+            if answer and answer.lower() in ("y", "yes"):
+                self.delete_starting_point(index)
+                self.preset_row = 0
+        elif c in ("\x7f", "\b", curses.KEY_BACKSPACE):
+            self.preset_query = self.preset_query[:-1]
+            self.preset_row = 0
+        elif isinstance(c, str) and len(c) == 1 and c.isprintable():
+            self.preset_query += c
+            self.preset_row = 1 if self.starting_point_matches(self.preset_query) else 0
+
+    def draw_starting_points(self):
+        h, w = self.scr.getmaxyx()
+        self.put(0, 0, self.fit(" Starting points", w - 1),
+                 self.c(7) | curses.A_BOLD)
+        self.put(1, 0, self.fit(" /" + self.preset_query, w - 1),
+                 self.c(6))
+
+        matches = self.starting_point_matches(self.preset_query)
+        rows = [None] + [item for _, item in matches]
+        self.preset_row = min(self.preset_row, len(rows) - 1)
+        room = max(0, (h - 6) // 3)
+
+        if room:
+            if self.preset_row < self.preset_top:
+                self.preset_top = self.preset_row
+            elif self.preset_row >= self.preset_top + room:
+                self.preset_top = self.preset_row - room + 1
+            self.preset_top = max(0, min(self.preset_top, len(rows) - room))
+
+        y = 2
+        for n, item in enumerate(
+                rows[self.preset_top:self.preset_top + room],
+                self.preset_top):
+            selected = n == self.preset_row
+            attr = curses.A_REVERSE if selected else self.c(6)
+            if item is None:
+                self.put(y, 0, self.fit(" + New starting point", w - 1), attr)
+            else:
+                self.put(y, 0, self.fit(" " + item["name"], w - 1), attr)
+                self.put(y + 1, 0, self.fit_tail(" " + item["folder"], w - 1),
+                         self.c(1))
+                risky = item["permissions"] == "never-ask"
+                permission = "! NEVER ASK" if risky else PERMISSIONS[item["permissions"]][1]
+                detail = permission + " | " + MODELS[item["model"]]
+                self.put(y + 2, 0, self.fit(" " + detail, w - 1),
+                         self.c(2) | curses.A_BOLD if risky else self.c(1))
+            y += 3
+
+        if self.msg and time.time() < self.msg_until:
+            self.put(h - 4, 0, self.fit(" " + self.msg, w - 1), self.c(2))
+        self.put(h - 3, 0, self.fit(" Type to filter", w - 1), self.c(1))
+        self.put(h - 2, 0, self.fit(" Enter open  Tab rename", w - 1), self.c(1))
+        self.put(h - 1, 0, self.fit(" Ctrl+D delete  Esc back", w - 1), self.c(1))
+
+    def raw_starting_points(self):
+        items = self.settings.values.get("starting_points", [])
+        return items if isinstance(items, list) else []
+
+    def starting_point_matches(self, query=""):
+        return [
+            (i, item)
+            for i, item in enumerate(self.raw_starting_points())
+            if valid_starting_point(item)
+            and query.casefold() in item["name"].casefold()
+        ]
+
+    def save_starting_point(self, name, folder, model, permissions):
+        name = name.strip()
+        if not name or not folder:
+            self.say("Name and folder required")
+            return False
+        folder = os.path.expanduser(folder)
+        if not os.path.isabs(folder):
+            folder = os.path.join(self.cwd(), folder)
+        if not os.path.isdir(folder):
+            self.say("No such folder")
+            return False
+        if model not in MODELS or permissions not in PERMISSIONS:
+            self.say("Invalid session options")
+            return False
+        items = list(self.raw_starting_points())
+        if any(valid_starting_point(item) and item["name"].casefold() == name.casefold()
+               for item in items):
+            self.say("Name already exists")
+            return False
+        items.append(dict(name=name, folder=folder, model=model,
+                          permissions=permissions))
+        self.settings["starting_points"] = items
+        self.say("Starting point saved")
+        return True
+
+    def start_starting_point(self, index):
+        items = self.raw_starting_points()
+        if not 0 <= index < len(items) or not valid_starting_point(items[index]):
+            return False
+        item = items[index]
+        if not os.path.isdir(item["folder"]):
+            self.say("No such folder")
+            return False
+        self.new(item["folder"], model=item["model"],
+                 permissions=item["permissions"])
+        return True
+
+    def rename_starting_point(self, index, name):
+        items = list(self.raw_starting_points())
+        name = name.strip()
+        if not name or not 0 <= index < len(items) or not valid_starting_point(items[index]):
+            return False
+        if any(i != index and valid_starting_point(item)
+               and item["name"].casefold() == name.casefold()
+               for i, item in enumerate(items)):
+            self.say("Name already exists")
+            return False
+        items[index] = dict(items[index], name=name)
+        self.settings["starting_points"] = items
+        self.say("Starting point renamed")
+        return True
+
+    def delete_starting_point(self, index):
+        items = list(self.raw_starting_points())
+        if not 0 <= index < len(items) or not valid_starting_point(items[index]):
+            return False
+        del items[index]
+        self.settings["starting_points"] = items
+        self.say("Starting point deleted")
+        return True
+
     def next_waiting(self):
         """Open the next session that is waiting, or else the next unread one."""
         # Start after the selected row and wrap around, so repeated presses move on.
@@ -1143,9 +1324,18 @@ class Deck:
             if target is None:
                 return
             self.help_top = None
-        elif c == "?" and not self.searching:
+        elif c == "?" and not self.searching and not self.preset_open:
             self.help_top = 0
             return
+        if self.preset_open:
+            if target is not None:
+                self.preset_open = False
+                self.preset_draft = None
+                self.options = None
+            elif self.options is None:
+                return self.starting_points_key(c)
+            else:
+                return self.options_key(c)
         if self.searching and c != curses.KEY_MOUSE and target != "/":
             if target is not None:
                 return
@@ -1269,6 +1459,11 @@ class Deck:
             self.activate(self.rows[int(c) - 1])
         elif c == "n":
             self.new()
+        elif c == "P":
+            self.preset_open = True
+            self.preset_query = ""
+            self.preset_row = 0
+            self.preset_top = 0
         elif c == "N":
             self.choose_options()
         elif c == "f":
@@ -1426,6 +1621,9 @@ class Deck:
             return self.scr.refresh()
         if self.options is not None:
             self.draw_options()
+            return self.scr.refresh()
+        if self.preset_open:
+            self.draw_starting_points()
             return self.scr.refresh()
         plain = self.plain_symbols()
         title = "/" + self.search if self.searching else self.settings["title"]

@@ -77,6 +77,7 @@ In the sidebar:
 | `↑` `↓` `Enter` | choose and open |
 | `n` / `f` | new session here / in another folder (pick a recent folder with `↑` `↓`, or type a path with `Tab`) |
 | `N` | new session with a model and permissions you choose, just for that one |
+| `P` | open saved starting points |
 | `d` | new session in the selected session's folder |
 | `b` | branch: open a copy of the selected conversation, leaving the original running |
 | `v` | open the selected session side by side, switch the second view, or press again on it to close (sessions keep running) |
@@ -102,6 +103,23 @@ In the sidebar:
 After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json, with each session's note, star, section and mark. A resumed session gets these back, and the name you gave it with `e`. Running sessions are skipped. Running `deckrail stop` clears the list. Recent folders for `f` are saved privately in folders.json beside config.json.
 
 You can also click a row, section or setting. Drag a session onto another one to put it there, or onto a section's name to move it into that section; dragging a selected session to another section takes every selected one. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
+
+### Saved starting points
+
+Press `P` in the sidebar to open saved starting points. Each starting point
+stores a name, folder, model and permission mode in `config.json`.
+
+- Select **+ New starting point** to save a new one.
+- Type to filter starting points by name.
+- Use the arrow keys to select an entry and Enter to start it.
+- Press Tab to rename the selected entry.
+- Press Ctrl+D to delete it, with confirmation.
+- Press Esc to return to the sidebar.
+
+Folders are stored as absolute paths so starting points work regardless of
+where deckrail was launched. If a folder no longer exists, deckrail reports
+the error without starting a session. Starting points using **Never ask**
+permissions are clearly marked.
 
 ## Make it yours
 
