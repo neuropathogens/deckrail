@@ -140,6 +140,7 @@ Settings are saved in `~/.config/deckrail/config.json`. You can add your own the
 - `deckrail`: open, or come back to running sessions
 - `deckrail status`: list running sessions with status and name, even when deckrail is closed (missing status shows as `unknown`)
 - `deckrail status --json`: print running sessions as a JSON array of `name` and `status` objects (`[]` when none)
+- `deckrail go NAME`: switch to a session from another terminal. Part of the name is enough if only one session has it, and case doesn't matter. If deckrail is closed, you'll see that session when you open it. Exits 1 and changes nothing when no session or several match.
 - `deckrail doctor`: check tmux, Claude Code, settings and the sidebar crash log without starting sessions or changing files
 - `deckrail reload`: restart the layout without touching sessions
 - `deckrail stop`: end every session and quit
