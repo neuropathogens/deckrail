@@ -88,15 +88,19 @@ In the sidebar:
 | `J` `K` | move the session or section down / up |
 | `Enter` on a section | collapse or expand it |
 | `,` | settings (including Git branch display) |
-| `/` | filter sessions by name; Enter opens a match, Esc clears |
+| `/` | filter by name, folder (`~` for home) or visible Git branch; Enter prefers a name match, ↑/↓ choose, Esc clears |
 | `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |
 | `q` | quit; sessions keep running |
+
+After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json. Running sessions are skipped. Running `deckrail stop` clears the list.
 
 You can also click a row, section or setting. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
 
 ## Make it yours
 
 Press `,` to change the name at the top, theme, width, key hints, Git branch display, and the permissions new sessions start with. Collapsed sections still show sessions that need you.
+
+**The terminal title** shows how many sessions need you, such as `(2) deckrail`, so you can tell even when the window is behind others.
 
 **Desktop notifications** are off by default. Press `,` and turn them on to get an alert when another session starts waiting for you or finishes work. Each change sends one notification with the session name, so consider who can see your desktop. The current session stays quiet. Linux uses `notify-send` when installed, and macOS uses `osascript`. Windows uses the PowerShell 5.1 it comes with, so there the notification is from "Windows PowerShell". If you see none, check Settings > System > Notifications.
 
@@ -141,10 +145,20 @@ deckrail runs two private tmux servers: one owns your sessions, the other draws 
 
 Status comes from the files Claude Code keeps in `~/.claude/sessions`. deckrail only reads them, and sends nothing over the network. That format is undocumented, so a Claude Code update could break the status marks. If that happens, please open an issue.
 
-In **Other windows**, Enter focuses a session in macOS Terminal or Konsole.
+In **Other windows**, Enter focuses a session in macOS Terminal, iTerm2, Konsole, or kitty.
 Konsole tab selection needs `busctl`. Raising the Konsole window also needs
 X11 and `xdotool`. On Wayland, deckrail can select the tab and asks you to
 switch to the window.
+
+On Linux, set `allow_remote_control socket-only` in `kitty.conf` and start
+kitty with a private socket (for example,
+`kitty --listen-on unix:"$XDG_RUNTIME_DIR/kitty-{kitty_pid}"`). Keep this
+socket private because it grants control of the terminal.
+
+deckrail reads `KITTY_LISTEN_ON` when the layout starts. If you change it,
+run `deckrail reload` from inside kitty. If the variable is unset, deckrail
+skips kitty. It matches sessions by the shell process's tty under `/proc`.
+
 On Unix, sessions inside an already-running tmux server can also be selected if that server has an attached client in a supported terminal. Deckrail looks in tmux's normal socket directory (including named sockets) and at the inherited tmux socket; it never starts another server or attaches to a detached session.
 
 [Adding your terminal](CONTRIBUTING.md#adding-a-terminal) is a good first contribution.

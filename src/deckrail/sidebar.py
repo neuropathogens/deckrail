@@ -7,7 +7,7 @@ import threading
 import time
 import unicodedata
 
-from deckrail import claude, terminals, tmux, windows
+from deckrail import claude, restore, terminals, tmux, windows
 from deckrail.claude import NEEDS_YOU, WORKING
 from deckrail.settings import PERMISSIONS, WIDTHS, Settings
 
@@ -185,7 +185,9 @@ class Deck:
         self.manual_unread = set()
         self.last = {}          # key -> previous status
         self.waiting_since = {} # key -> monotonic time when its current attention status began
+        self.titled = None      # number of waiting sessions in the terminal title
         self.branch_cache = {}  # cwd -> (time, branch)
+        self.remembered = {}
         self.procs = claude.Processes()
         self.msg, self.msg_until = "", 0
         self.active = None
@@ -201,6 +203,7 @@ class Deck:
     def refresh(self):
         attached, extra = claude.discover(self.procs)
         rows = []
+        snapshot = {}
         for w in attached:
             s = w["session"]
             row = dict(
@@ -209,9 +212,17 @@ class Deck:
                 name=w["name"], mark=w["mark"],
                 status="exited" if w["dead"] else (s or {}).get("status", ""), active=w["active"],
                 cwd=(s or {}).get("cwd"), sid=(s or {}).get("sessionId"))
+            win = w["win"]
+            if not w["dead"] and not w["job"] and w["kind"] != "shell":
+                if s and s.get("sessionId") and s.get("cwd"):
+                    snapshot[win] = (s["sessionId"], {"cwd": s["cwd"], "name": w["name"]})
+                elif win in self.remembered:
+                    snapshot[win] = self.remembered[win]
             if self.settings["branch"] and s:
                 row["branch"] = self.git_branch(s.get("cwd"))
             rows.append(row)
+        if rows and snapshot != self.remembered and restore.save(dict(snapshot.values())):
+            self.remembered = snapshot
         for e in extra:
             s = e["session"]
             row = dict(key="p%d" % s["pid"], win=None, name=e["name"], mark="",
@@ -249,7 +260,15 @@ class Deck:
         self.unread &= set(self.last)
         self.manual_unread &= set(self.last)
         self.rows = rows
+        self.update_title()
         self.arrange()
+
+    def update_title(self):
+        """Count every session that needs you, even the open one: the terminal may be behind other windows."""
+        count = sum(r["status"] in NEEDS_YOU for r in self.rows)
+        if count != self.titled:
+            self.titled = count
+            tmux.ui("set", "-t", "deck", "set-titles-string", "(%d) deckrail" % count if count else "deckrail")
 
     def git_branch(self, cwd):
         if not isinstance(cwd, str) or not cwd:
@@ -268,12 +287,34 @@ class Deck:
         self.branch_cache[cwd] = (now, branch)
         return branch
 
+    def search_match(self, row):
+        """Return the matching field and display value, in name/folder/branch order."""
+        query = self.search.casefold()
+        if query in row["name"].casefold():
+            return "name", row["name"]
+        cwd = row.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            folder = os.path.normpath(cwd)
+            home = os.path.normpath(os.path.expanduser("~"))
+            try:
+                # Compare whole path components, not a prefix such as /home/me-other.
+                if os.path.normcase(os.path.commonpath((home, folder))) == os.path.normcase(home):
+                    relative = os.path.relpath(folder, home)
+                    folder = "~" if relative == "." else os.path.join("~", relative)
+            except ValueError:  # relative path or a different Windows drive
+                pass
+            if query in folder.casefold():
+                return "folder", folder
+        branch = row.get("branch")
+        if self.settings["branch"] and isinstance(branch, str) and branch and query in branch.casefold():
+            return "branch", branch
+        return None
+
     def arrange(self):
         """Work out what is visible. A collapsed section still shows rows that need attention."""
         self.nav = []
         for name in self.sections:
-            matches = [r for r in self.rows if r["section"] == name and
-                       self.search.casefold() in r["name"].casefold()]
+            matches = [r for r in self.rows if r["section"] == name and self.search_match(r)]
             if self.search and not matches:
                 continue
             closed = name in self.settings["collapsed"] and not self.search
@@ -281,8 +322,10 @@ class Deck:
             self.nav += [r for r in matches if not closed or self.loud(r)]
         if self.cursor not in [i["key"] for i in self.nav]:
             keys = {i["key"] for i in self.nav}
-            self.cursor = self.active if self.active in keys else next(
-                (i["key"] for i in self.nav if "header" not in i), None)
+            name_hit = next((i["key"] for i in self.nav if self.search and "header" not in i
+                             and self.search_match(i)[0] == "name"), None)
+            self.cursor = name_hit or (self.active if self.active in keys else next(
+                (i["key"] for i in self.nav if "header" not in i), None))
 
     def loud(self, r):
         return r["active"] or r["key"] in self.unread or r["status"] in NEEDS_YOU
@@ -592,8 +635,16 @@ class Deck:
                     self.reveal = True
                 return
             self.arrange()
-            if self.search and self.current() and "header" in self.current():
-                self.cursor = next((r["key"] for r in self.nav if "header" not in r), self.cursor)
+            if self.search:
+                matches = [r for r in self.nav if "header" not in r]
+                # A typed query defaults to a name hit, even when a folder hit is
+                # active or belongs to an earlier section. Arrow keys can override it.
+                first_name = next((r for r in matches if self.search_match(r)[0] == "name"), None)
+                if first_name:
+                    self.cursor = first_name["key"]
+                elif matches and (not self.current() or "header" in self.current()):
+                    self.cursor = matches[0]["key"]
+                self.reveal = True
             return
         if c == "/" and self.editing is None:
             self.searching = True
@@ -677,7 +728,10 @@ class Deck:
                 return self.say("Close it in its window")
             busy = "It's still working. " if r["status"] in WORKING else ""
             if (self.ask(busy + "Close? y/n") or "").lower().startswith("y"):
-                tmux.sessions("kill-window", "-t", r["win"])
+                if not tmux.sessions("kill-window", "-t", r["win"]).returncode:
+                    remembered = self.remembered
+                    if remembered.pop(r["win"], None):
+                        restore.save(dict(remembered.values()))
         elif c == "q":
             tmux.detach()
         elif c in ("\x1b", "\t", curses.KEY_RIGHT):
@@ -766,7 +820,24 @@ class Deck:
                 lines += [(None, ""), (r, None)]
             else:
                 lines.append((r, number[r["key"]]))
-                if r.get("branch"):
+                match = self.search_match(r) if self.search else None
+                if match and match[0] != "name":
+                    field, value = match
+                    label = "  %s: " % field
+                    detail = value
+                    if width(label + value) > w - 1:
+                        # Keep the actual matching part on screen when a long path
+                        # would otherwise hide it beyond the right edge.
+                        offset = value.casefold().find(self.search.casefold())
+                        folded = 0
+                        for start, char in enumerate(value):
+                            folded += len(char.casefold())
+                            if folded > offset:
+                                if width(label + value[:start] + self.search) > w - 1:
+                                    detail = ("…" if start else "") + value[start:]
+                                break
+                    lines.append(({"branch_line": True, "session": r}, label + detail))
+                if r.get("branch") and not (match and match[0] == "branch"):
                     lines.append(({"branch_line": True, "session": r}, "  " + r["branch"]))
             last = n + 1 == len(self.nav) or "header" in self.nav[n + 1]
             if last and (r.get("header") or r.get("section")) == "Sessions":
