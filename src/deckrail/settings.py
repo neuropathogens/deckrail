@@ -32,7 +32,7 @@ THEMES = {
 
 DEFAULTS = {"title": "deckrail", "theme": "default", "permissions": "default", "width": 30,
             "hints": True, "branch": False, "notifications": False,
-            "sections": [], "collapsed": [], "themes": {}}
+            "sections": [], "collapsed": [], "themes": {}, "symbols": "unicode"}
 
 
 def default_path():
@@ -45,6 +45,8 @@ def valid(key, value):
         return False
     if key == "permissions":
         return value in PERMISSIONS
+    if key == "symbols":
+        return value in ("unicode", "plain")
     if key == "width":
         return 20 <= value <= 80
     if key in ("sections", "collapsed"):
