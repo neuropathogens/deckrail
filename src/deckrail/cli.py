@@ -18,6 +18,22 @@ def pane(name):
     return tmux.program(sys.executable, main, name)
 
 
+def shortcut_bindings(keys):
+    """tmux commands that change the bindings in ui.conf to the keys from the settings."""
+    def key(c):
+        # tmux ends the command at a plain ; and psmux doesn't know the key with a backslash.
+        return "M-" + ("\\;" if c == ";" and not tmux.WINDOWS else c)
+    changed = [name for name in ("new", "find", "focus") if keys[name] != settings.SHORTCUTS[name]]
+    commands = [["unbind", "-n", key(settings.SHORTCUTS[name])] for name in changed]
+    if keys["sessions"] == "off":
+        commands += [["unbind", "-n", key(c)] for c in "123456789"]
+    # The sidebar gets the same codes whatever the key is.
+    actions = {"new": ["send-keys", "-t", "deck:0.0", "Escape", "n"],
+               "find": ["send-keys", "-t", "deck:0.0", "Escape", "/"],
+               "focus": ["if", "-F", "#{pane_at_left}", "select-pane -R", "select-pane -L"]}
+    return commands + [["bind", "-n", key(keys[name]), *actions[name]] for name in changed if keys[name] != "off"]
+
+
 def start():
     if os.environ.get("TMUX"):
         inside = "/%s-" % tmux.SOCKET in os.environ["TMUX"]
@@ -40,11 +56,13 @@ def start():
             tmux.sessions("kill-session", "-t", tmux.SPLIT_SESSION)
         restore.offer()
         size = shutil.get_terminal_size((160, 45))
+        saved = Settings()
         for args in (["new-session", "-d", "-s", "deck", "-c", cwd, "-x", str(size.columns),
                       "-y", str(size.lines), *pane("_sidebar")],
                      ["set", "-t", "deck", "@cwd", cwd],
                      ["split-window", "-h", "-t", "deck:0.0", "-c", cwd, *pane("_main")],
-                     ["resize-pane", "-t", "deck:0.0", "-x", str(Settings()["width"])]):
+                     ["resize-pane", "-t", "deck:0.0", "-x", str(saved["width"])],
+                     *shortcut_bindings(settings.shortcuts(saved["shortcuts"])[0])):
             if tmux.WINDOWS and args[0] == "resize-pane":
                 continue  # the sidebar does it, see Deck.resize()
             r = tmux.ui(*args)
@@ -88,24 +106,34 @@ def log_path():
 
 
 def check_config():
+    """The check of config.json, and the values in it that can be used."""
     path = settings.default_path()
     try:
         if not stat.S_ISREG(os.stat(path).st_mode):
-            return False, "not a regular file: " + path
+            return (False, "not a regular file: " + path), {}
         with open(path, encoding="utf-8") as f:
             values = json.load(f)
     except FileNotFoundError:
         if os.path.lexists(path):
-            return False, "cannot read " + path
-        return True, "not found; defaults will be used"
+            return (False, "cannot read " + path), {}
+        return (True, "not found; defaults will be used"), {}
     except (OSError, ValueError):
-        return False, "cannot read valid JSON from " + path
+        return (False, "cannot read valid JSON from " + path), {}
     if not isinstance(values, dict):
-        return False, "expected a JSON object in " + path
-    ignored = [key for key in settings.DEFAULTS if key in values and not settings.valid(key, values[key])]
+        return (False, "expected a JSON object in " + path), {}
+    ignored = settings.ignored(values)
     if ignored:
-        return False, "invalid settings: " + ", ".join(ignored) + " (" + path + ")"
-    return True, "readable: " + path
+        return (False, "invalid settings: " + ", ".join(ignored) + " (" + path + ")"), values
+    return (True, "readable: " + path), values
+
+
+def describe_shortcuts(values):
+    chosen = values.get("shortcuts", {})
+    keys, _ = settings.shortcuts(chosen if settings.valid("shortcuts", chosen) else {})
+    if keys["sessions"] == "on":
+        keys["sessions"] = "1-9"
+    option = "Alt+" if tmux.WINDOWS else "Option+"
+    return ", ".join("%s %s" % (name, key if key == "off" else option + key) for name, key in keys.items())
 
 
 def check_sidebar_log():
@@ -129,11 +157,13 @@ def doctor():
     """Report each setup check without starting sessions or changing any files."""
     bad = tmux.problem(require_version=True)
     executable = shutil.which(claude.executable())
+    config, values = check_config()
     checks = [
         ("tmux", (not bad, bad or "version %d.%d or newer" % tmux.MIN_VERSION)),
         ("Claude Code", (bool(executable), executable or
                          "not found; install it or set DECKRAIL_CLAUDE to its path")),
-        ("config.json", check_config()),
+        ("config.json", config),
+        ("shortcuts", (True, describe_shortcuts(values))),
         ("sidebar.log", check_sidebar_log()),
     ]
     for label, (ok, message) in checks:
