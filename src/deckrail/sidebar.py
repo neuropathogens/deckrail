@@ -7,9 +7,9 @@ import threading
 import time
 import unicodedata
 
-from deckrail import claude, restore, terminals, tmux, windows
+from deckrail import claude, folders, restore, terminals, tmux, windows
 from deckrail.claude import NEEDS_YOU, WORKING
-from deckrail.settings import PERMISSIONS, WIDTHS, Settings
+from deckrail.settings import MODELS, PERMISSIONS, WIDTHS, Settings
 
 if tmux.WINDOWS:
     from deckrail import wincurses as curses
@@ -32,17 +32,17 @@ MARK_COLORS = {
 }
 STARRED = "Starred"
 BUILT_IN = ["Sessions", "Shells", "Background", "Other windows"]
-HINTS = ["\u23251-9 switch  \u2325n new", "\u2325s sidebar", "\u2191\u2193 \u23ce open  v split  / find", "n new  f folder  r resume",
+HINTS = ["\u23251-9 switch  \u2325n new", "\u2325s sidebar", "\u2191\u2193 \u23ce open  e rename  / find", "n new  f folder  r resume",
          "s shell  x close  q quit", "* star  m section  J/K move", ", settings  u unread  ? help"]
 HELP = [
     ("Anywhere", [
         "⌥1-9 switch session", "⌥n   new session", "⌥s   toggle focus",
     ]),
     ("Sidebar", [
-        "↑/k ↓/j select  w next", "Enter    open/toggle", "Space toggle  b copy",
-        "1-9 switch  v split", "n new  d same  f pick", "r resume   s shell",
+        "↑/k ↓/j select  w next", "Enter open  b copy", "Space select/toggle",
+        "1-9 switch  v split", "n new  d same  f pick", "N pick model  s shell",
         "e rename   x close", "* star  u mark unread", "m section  c mark",
-        "J/K move down/up", "Esc/Tab/→ to session", ", settings   / search",
+        "J/K move down/up", "Esc clear / to session", ", settings   / search",
         "q quit (keep sessions)",
     ]),
     ("Settings", [
@@ -57,6 +57,7 @@ SETTINGS = [("title", "Name"), ("theme", "Theme"), ("permissions", "New session 
             ("width", "Width"), ("hints", "Key hints"), ("branch", "Git branch")]
 if sys.platform in ("darwin", "linux", "win32"):
     SETTINGS.append(("notifications", "Desktop notifications"))
+OPTIONS = [("model", list(MODELS)), ("permissions", list(PERMISSIONS))]  # for one new session
 
 
 def notify(name, waiting):
@@ -119,6 +120,43 @@ def fit(s, n):
     return s + "…" + " " * (n - 1 - width(s))
 
 
+def fit_tail(s, n):
+    """Fit a path into n columns, keeping the end when it has to be cut."""
+    if n <= 0:
+        return ""
+    s = "".join(c for c in s if c.isprintable())
+    if width(s) <= n:
+        return s + " " * (n - width(s))
+    while s and width(s) > n - 1:
+        s = s[1:]
+    return "…" + s + " " * (n - 1 - width(s))
+
+
+def display_folder(folder, home):
+    """Shorten a folder under home to ~/... for display."""
+    norm_home = os.path.normpath(home)
+    norm_folder = os.path.normpath(folder)
+    if os.path.normcase(norm_folder) == os.path.normcase(norm_home):
+        return "~"
+    prefix = norm_home + os.sep
+    if os.path.normcase(norm_folder).startswith(os.path.normcase(prefix)):
+        return "~" + os.sep + norm_folder[len(prefix):]
+    return norm_folder
+
+
+def match_folders(recent, text, home):
+    """Filter recent folders by the typed query, matching full or ~-shortened paths."""
+    if not text or text in ("~/", "~" + os.sep):
+        return list(recent)
+    query = text[2:] if text.startswith(("~/", "~" + os.sep)) else text
+    q = (query.rstrip("/\\") or query).casefold()
+    t = text.casefold()
+    expanded = os.path.expanduser(text).casefold()
+    return [f for f in recent
+            if q in f.casefold() or q in display_folder(f, home).casefold()
+            or t in display_folder(f, home).casefold() or expanded in f.casefold()]
+
+
 def short_duration(elapsed):
     """A compact elapsed time that leaves room for the session name."""
     seconds = max(0, int(elapsed))
@@ -175,6 +213,8 @@ class Deck:
         self.scr = scr
         self.settings = settings or Settings()
         self.editing = None     # row number on the settings screen, or None
+        self.options = None     # choices on the new session screen, or None
+        self.option_row = 0     # row number on that screen
         self.help_top = None    # first visible help row, or None when closed
         self.rows = []          # every session, in display order
         self.nav = []           # what the cursor moves over: section headers and visible rows
@@ -183,6 +223,7 @@ class Deck:
         self.focused = False
         self.unread = set()
         self.manual_unread = set()
+        self.selected = set()
         self.last = {}          # key -> previous status
         self.waiting_since = {} # key -> monotonic time when its current attention status began
         self.titled = None      # number of waiting sessions in the terminal title
@@ -203,7 +244,11 @@ class Deck:
     # ---- data -------------------------------------------------------------
     def refresh(self):
         attached, extra = claude.discover(self.procs)
-        split_win = tmux.split_window_id()
+        pane_id = tmux.split_pane_id()
+        split_win = tmux.split_window_id() if pane_id else ""
+        if pane_id and not split_win:
+            tmux.ui("kill-pane", "-t", pane_id)
+            tmux.cleanup_split()
         self.split_active = split_win or None
         rows = []
         snapshot = {}
@@ -264,6 +309,7 @@ class Deck:
         self.last = {r["key"]: r["status"] for r in rows}
         self.unread &= set(self.last)
         self.manual_unread &= set(self.last)
+        self.selected &= {r["key"] for r in rows if r["win"]}
         self.rows = rows
         self.update_title()
         self.arrange()
@@ -359,9 +405,7 @@ class Deck:
         pane_id = tmux.ui("show", "-v", "-t", "deck", "@split_pane").stdout.strip()
         if pane_id:
             tmux.ui("kill-pane", "-t", pane_id)
-        tmux.sessions("kill-session", "-t", tmux.SPLIT_SESSION)
-        tmux.ui("set", "-u", "-t", "deck", "@split_pane")
-        tmux.ui("set", "-t", "deck", "@last_session_pane", "1")
+        tmux.cleanup_split()
         self.split_active = None
         self.say("Split view closed")
 
@@ -371,7 +415,12 @@ class Deck:
             return self.say("Split view isn't supported on Windows")
         if not r["win"]:
             return self.say("Only sessions opened here")
-        current_split = tmux.split_window_id() or self.split_active
+        pane_id = tmux.split_pane_id()
+        current_split = tmux.split_window_id() if pane_id else ""
+        if pane_id and not current_split:
+            tmux.ui("kill-pane", "-t", pane_id)
+            tmux.cleanup_split()
+        self.split_active = current_split or None
         if current_split and r["win"] == current_split:
             return self.close_split()
         if current_split:
@@ -411,18 +460,24 @@ class Deck:
         return path if os.path.isdir(path) else os.path.expanduser("~")
 
     def open_window(self, command, kind="claude", cwd=None, job=""):
-        r = tmux.sessions("new-window", "-t", "main:", "-c", cwd or self.cwd(), "-P", "-F", "#{window_id}", *command)
+        pane = self.last_session_pane() if self.split_active else "1"
+        session = tmux.target_session(bool(self.split_active), pane)
+        r = tmux.sessions("new-window", "-t", session + ":", "-c", cwd or self.cwd(), "-P", "-F", "#{window_id}", *command)
         win = r.stdout.strip()
         if r.returncode or not win:
             return self.say("Could not open it")
         tmux.sessions("set", tmux.SCOPE, "-t", win, "@kind", kind)
         if job:
             tmux.sessions("set", tmux.SCOPE, "-t", win, "@job", job)
+        if session == tmux.SPLIT_SESSION:
+            self.split_active = win
         self.cursor = win
         self.to_main()
 
-    def new(self, cwd=None):
-        self.open_window(claude.command(self.settings), cwd=cwd)
+    def new(self, cwd=None, **options):
+        if cwd and os.path.isdir(cwd):
+            folders.record(cwd, self.settings.path)
+        self.open_window(claude.command(self.settings, **options), cwd=cwd)
 
     def branch(self, r):
         """Open a copy of a session's conversation; the original is left as it is."""
@@ -443,8 +498,11 @@ class Deck:
         tmux.sessions("set", tmux.SCOPE, "-t", r["win"], name, value) if value else \
             tmux.sessions("set", tmux.SCOPE + "u", "-t", r["win"], name)
 
-    def star(self, r):
-        self.option(r, "@star", "" if r["star"] else "1")
+    def star(self, rows):
+        rows = [rows] if isinstance(rows, dict) else rows
+        value = "" if all(r["star"] for r in rows) else "1"
+        for r in rows:
+            self.option(r, "@star", value)
 
     def mark_display(self, mark):
         """Return (glyph, color_pair_id) for a session mark."""
@@ -464,15 +522,47 @@ class Deck:
             value = value.lower()
         self.option(r, "@mark", value)
 
-    def move_to_section(self, r):
-        name = self.ask("Section (blank = none)", r["custom"])
+    def move_to_section(self, rows):
+        rows = [rows] if isinstance(rows, dict) else rows
+        customs = {r["custom"] for r in rows}
+        initial = next(iter(customs)) if len(customs) == 1 else ""
+        name = self.ask("Section (blank = none)", initial)
         if name is None:
             return
         name = self.section_name(name)
-        if name == STARRED:
-            return self.option(r, "@star", "1")
-        self.option(r, "@section", "" if name in BUILT_IN else name)
-        self.option(r, "@star", "")
+        for r in rows:
+            if name == STARRED:
+                self.option(r, "@star", "1")
+            else:
+                self.option(r, "@section", "" if name in BUILT_IN else name)
+                self.option(r, "@star", "")
+
+    def close_sessions(self, rows):
+        rows = [rows] if isinstance(rows, dict) else rows
+        if len(rows) == 1 and not self.selected:
+            busy = "It's still working. " if rows[0]["status"] in WORKING else ""
+            prompt = busy + "Close? y/n"
+        else:
+            working = sum(1 for r in rows if r["status"] in WORKING)
+            if working:
+                prompt = "Close %d (%d working)? y/n" % (len(rows), working)
+            else:
+                prompt = "Close %d session%s? y/n" % (len(rows), "" if len(rows) == 1 else "s")
+        if not (self.ask(prompt) or "").lower().startswith("y"):
+            return
+        changed = False
+        failed = 0
+        for r in rows:
+            if tmux.sessions("kill-window", "-t", r["win"]).returncode:
+                failed += 1
+            else:
+                self.selected.discard(r["key"])
+                if self.remembered.pop(r["win"], None):
+                    changed = True
+        if changed:
+            restore.save(dict(self.remembered.values()))
+        if failed:
+            self.say("Couldn't close %d session%s" % (failed, "" if failed == 1 else "s"))
 
     def section_name(self, typed):
         """An existing section if the name matches one, ignoring case."""
@@ -559,27 +649,63 @@ class Deck:
             self.editing = None
 
     def draw_settings(self):
+        rows = [(name, label, self.value(name)) for name, label in SETTINGS]
+        self.draw_choices("Settings", rows, self.editing, self.settings["permissions"], "setting", "esc done")
+
+    def draw_choices(self, title, rows, selected, permissions, kind, keys):
+        """A screen of (name, label, value) rows, with a note under the permissions."""
         h, w = self.scr.getmaxyx()
-        self.put(0, 0, fit(" Settings", w - 1), self.c(7) | curses.A_BOLD)
+        self.put(0, 0, fit(" " + title, w - 1), self.c(7) | curses.A_BOLD)
         y = 2
-        note = PERMISSIONS[self.settings["permissions"]][2]
-        # Reserve the bottom two rows for shortcuts. Only space out settings if they all fit.
-        needed = 2 * len(SETTINGS) + bool(note)
-        gap = 1 if needed + len(SETTINGS) - 1 <= h - y - 2 else 0
-        for n, (name, label) in enumerate(SETTINGS):
-            on = n == self.editing
+        note = PERMISSIONS[permissions][2]
+        # Reserve the bottom two rows for shortcuts. Only space out the rows if they all fit.
+        needed = 2 * len(rows) + bool(note)
+        gap = 1 if needed + len(rows) - 1 <= h - y - 2 else 0
+        for n, (name, label, value) in enumerate(rows):
+            on = n == selected
             self.put(y, 0, fit(" " + label, w - 1), self.c(1))
-            self.put(y + 1, 0, fit(" ‹ %s ›" % self.value(name) if on else "   " + self.value(name), w - 1),
+            self.put(y + 1, 0, fit(" ‹ %s ›" % value if on else "   " + value, w - 1),
                      self.c(5) | curses.A_BOLD if on else self.c(6))
-            self.hit[y] = self.hit[y + 1] = {"setting": n}
+            self.hit[y] = self.hit[y + 1] = {kind: n}
             y += 2
             if name == "permissions" and note:
-                risky = self.settings[name] == "never-ask"
+                risky = permissions == "never-ask"
                 self.put(y, 0, fit("   " + note, w - 1), self.c(2 if risky else 1))
                 y += 1
             y += gap
         self.put(h - 2, 0, fit(" ↑↓ choose  ←→ change", w - 1), self.c(1))
-        self.put(h - 1, 0, fit(" esc done", w - 1), self.c(1))
+        self.put(h - 1, 0, fit(" " + keys, w - 1), self.c(1))
+
+    # ---- new session screen -----------------------------------------------
+    def choose_options(self):
+        """Start from what n would use. The choices are kept apart from the saved settings."""
+        self.options = {"model": "default", "permissions": self.settings["permissions"]}
+        self.option_row = 0
+
+    def change_option(self, step):
+        name, names = OPTIONS[self.option_row]
+        self.options[name] = names[(names.index(self.options[name]) + step) % len(names)]
+
+    def options_key(self, c):
+        if c in (curses.KEY_DOWN, "j"):
+            self.option_row = (self.option_row + 1) % len(OPTIONS)
+        elif c in (curses.KEY_UP, "k"):
+            self.option_row = (self.option_row - 1) % len(OPTIONS)
+        elif c in (curses.KEY_RIGHT, "l", " "):
+            self.change_option(1)
+        elif c in (curses.KEY_LEFT, "h"):
+            self.change_option(-1)
+        elif c in ("\n", "\r", curses.KEY_ENTER):
+            options, self.options = self.options, None
+            self.new(**options)
+        elif c in ("\x1b", "q"):
+            self.options = None
+
+    def draw_options(self):
+        rows = [("model", "Model", MODELS[self.options["model"]]),
+                ("permissions", "Permissions", PERMISSIONS[self.options["permissions"]][1])]
+        self.draw_choices("New session", rows, self.option_row, self.options["permissions"],
+                          "option", "⏎ start  esc cancel")
 
     def resize(self):
         width = str(self.settings["width"])
@@ -641,6 +767,72 @@ class Deck:
                     text = complete(text)
                 elif isinstance(c, str) and c.isprintable():
                     text += c
+        finally:
+            self.scr.timeout(250)
+
+    def pick_folder(self):
+        """Pick a recent folder with arrows or type a path with Tab completion."""
+        recent = folders.load(self.settings.path)
+        text = "~/"
+        selected = 0 if recent else None
+        top = 0
+        self.scr.timeout(-1)
+        try:
+            while True:
+                h, w = self.scr.getmaxyx()
+                home = os.path.expanduser("~")
+                matches = match_folders(recent, text, home)
+                if not matches:
+                    selected = None
+                elif selected is not None:
+                    selected = max(0, min(selected, len(matches) - 1))
+                self.scr.erase()
+                self.put(0, 0, fit(" Start in folder", w - 1), self.c(7) | curses.A_BOLD)
+                room = max(0, h - 4)
+                if matches and room:
+                    if selected is not None:
+                        if selected < top:
+                            top = selected
+                        elif selected >= top + room:
+                            top = selected - room + 1
+                    top = max(0, min(top, max(0, len(matches) - room)))
+                    for n, folder in enumerate(matches[top:top + room], top):
+                        attr = curses.A_REVERSE if n == selected else self.c(6)
+                        self.put(1 + n - top, 0, " " + fit_tail(display_folder(folder, home), w - 2), attr)
+                elif room:
+                    self.put(1, 0, fit(" Type a path, Tab to complete", w - 1), self.c(1))
+                hint = " ↑↓ pick  Tab complete" if matches else " Start in which folder? Tab"
+                self.put(h - 2, 0, fit(hint, w - 1), curses.A_BOLD)
+                shown = text
+                while width(shown) > w - 5:
+                    shown = shown[1:]
+                self.put(h - 1, 0, fit(" › " + shown + "▏", w - 1), curses.A_BOLD)
+                self.scr.refresh()
+                try:
+                    c = read_key(self.scr, -1)
+                except curses.error:
+                    continue
+                if shortcut_key(c) is not None:
+                    continue
+                if c in ("\n", "\r", curses.KEY_ENTER):
+                    if selected is not None and 0 <= selected < len(matches):
+                        return matches[selected]
+                    return text.strip()
+                if c == "\x1b":
+                    return None
+                if c == curses.KEY_DOWN and matches:
+                    selected = 0 if selected is None else min(selected + 1, len(matches) - 1)
+                elif c == curses.KEY_UP and matches:
+                    selected = len(matches) - 1 if selected is None else max(selected - 1, 0)
+                elif c in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                    text = text[:-1]
+                    selected = None
+                elif c == "\t":
+                    text = complete_folder(text)
+                    selected = None
+                elif isinstance(c, str) and c.isprintable():
+                    text += c
+                    selected = None
         finally:
             self.scr.timeout(250)
 
@@ -716,7 +908,7 @@ class Deck:
                     self.cursor = matches[0]["key"]
                 self.reveal = True
             return
-        if c == "/" and self.editing is None:
+        if c == "/" and self.editing is None and self.options is None:
             self.searching = True
             self.search = ""
             self.arrange()
@@ -727,6 +919,10 @@ class Deck:
             if target is None:
                 return self.settings_key(c)
             self.editing = None
+        if self.options is not None and c != curses.KEY_MOUSE:
+            if target is None:
+                return self.options_key(c)
+            self.options = None
         if target is not None:
             c = target
         if c in (curses.KEY_DOWN, "j") and self.nav:
@@ -748,6 +944,21 @@ class Deck:
             self.say("Marked unread")
         elif r and "header" in r and c in ("\n", "\r", curses.KEY_ENTER, " "):
             self.toggle(r["header"])
+        elif c == " " and r:
+            if not r["win"]:
+                self.say("Only sessions opened here")
+            elif r["key"] in self.selected:
+                self.selected.remove(r["key"])
+            else:
+                self.selected.add(r["key"])
+        elif c in ("x", "*", "m") and self.selected:
+            targets = [row for row in self.rows if row["key"] in self.selected]
+            if c == "*":
+                self.star(targets)
+            elif c == "m":
+                self.move_to_section(targets)
+            else:
+                self.close_sessions(targets)
         elif r and "header" in r and c == "e":
             self.rename_section(r["header"])
         elif r and "header" in r and isinstance(c, str) and c in "x*mdcbv":
@@ -767,8 +978,10 @@ class Deck:
             self.activate(self.rows[int(c) - 1])
         elif c == "n":
             self.new()
+        elif c == "N":
+            self.choose_options()
         elif c == "f":
-            path = self.ask("Start in which folder? Tab", "~/", complete_folder)
+            path = self.pick_folder()
             if path:
                 path = os.path.expanduser(path)
                 self.new(path) if os.path.isdir(path) else self.say("No such folder")
@@ -798,14 +1011,11 @@ class Deck:
         elif c == "x" and r:
             if not r["win"]:
                 return self.say("Close it in its window")
-            busy = "It's still working. " if r["status"] in WORKING else ""
-            if (self.ask(busy + "Close? y/n") or "").lower().startswith("y"):
-                if not tmux.sessions("kill-window", "-t", r["win"]).returncode:
-                    remembered = self.remembered
-                    if remembered.pop(r["win"], None):
-                        restore.save(dict(remembered.values()))
+            self.close_sessions(r)
         elif c == "q":
             tmux.detach()
+        elif c == "\x1b" and self.selected:
+            self.selected.clear()
         elif c in ("\x1b", "\t", curses.KEY_RIGHT):
             self.to_main()
         elif c == curses.KEY_MOUSE:
@@ -820,6 +1030,9 @@ class Deck:
                 elif item and "setting" in item:
                     self.editing = item["setting"]
                     self.change(SETTINGS[self.editing][0], 1)
+                elif item and "option" in item:
+                    self.option_row = item["option"]
+                    self.change_option(1)
                 elif item and "header" in item:
                     self.toggle(item["header"])
                 elif item:
@@ -853,7 +1066,10 @@ class Deck:
         return ("$" if r.get("kind") == "shell" else "○"), self.c(1)
 
     def c(self, n):
-        return curses.color_pair(n)
+        try:
+            return curses.color_pair(n)
+        except curses.error:
+            return 0
 
     def draw_help(self, h, w):
         rows = []
@@ -880,6 +1096,9 @@ class Deck:
             return self.draw_help(h, w)
         if self.editing is not None:
             self.draw_settings()
+            return self.scr.refresh()
+        if self.options is not None:
+            self.draw_options()
             return self.scr.refresh()
         title = "/" + self.search if self.searching else self.settings["title"]
         self.put(0, 0, fit(" " + title, w - 1), self.c(7) | curses.A_BOLD)
@@ -953,7 +1172,7 @@ class Deck:
             if self.focused and item["key"] == self.cursor:
                 attr = sa = curses.A_REVERSE
             num = str(val + 1) if val < 9 else " "
-            self.put(y, 0, " " + sym + " ", sa)
+            self.put(y, 0, ("✓" if item["key"] in self.selected else " ") + sym + " ", sa)
             name_x = 3
             name_room = w - 7
             if has_marks:

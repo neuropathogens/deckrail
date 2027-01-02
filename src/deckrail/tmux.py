@@ -141,6 +141,32 @@ def target_session(split_open, last_pane):
     return SPLIT_SESSION if split_open and str(last_pane) == "2" else MAIN_SESSION
 
 
+def split_pane_id():
+    """UI pane id of the open split view when that pane still exists, else "".
+
+    When `@split_pane` points to a pane that is gone, removes the stale option
+    and any leftover grouped `main-split` session handle.
+    """
+    if WINDOWS:
+        return ""
+    pane_id = ui("show", "-v", "-t", "deck", "@split_pane").stdout.strip()
+    if not pane_id:
+        return ""
+    panes = ui("list-panes", "-t", "deck", "-F", "#{pane_id}").stdout.splitlines()
+    if pane_id in panes:
+        return pane_id
+    cleanup_split()
+    return ""
+
+
+def cleanup_split():
+    """Remove any leftover grouped split session handle without ending session windows."""
+    if not WINDOWS:
+        sessions("kill-session", "-t", SPLIT_SESSION)
+    ui("set", "-u", "-t", "deck", "@split_pane")
+    ui("set", "-t", "deck", "@last_session_pane", "1")
+
+
 def split_window_id():
     """Window id currently shown in the grouped secondary view, or "" when closed."""
     if WINDOWS or sessions("has-session", "-t", SPLIT_SESSION).returncode:

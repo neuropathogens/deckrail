@@ -36,6 +36,8 @@ def start():
         os.environ.pop(name, None)
     cwd = os.getcwd()
     if tmux.ui("has-session", "-t", "deck").returncode:
+        if not tmux.WINDOWS:
+            tmux.sessions("kill-session", "-t", tmux.SPLIT_SESSION)
         restore.offer()
         size = shutil.get_terminal_size((160, 45))
         for args in (["new-session", "-d", "-s", "deck", "-c", cwd, "-x", str(size.columns),
@@ -183,6 +185,8 @@ def status(as_json=False):
 
 def reload():
     tmux.ui("kill-server")
+    if not tmux.WINDOWS:
+        tmux.sessions("kill-session", "-t", tmux.SPLIT_SESSION)
     print("Layout stopped, sessions still running. Run deckrail to reopen it.")
 
 

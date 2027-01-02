@@ -280,6 +280,33 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: "Shells can't be branched" in d.sidebar(), "the message")
         self.assertEqual(len(windows()), 3)
 
+    def test_choosing_options_for_one_session(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+
+        def count():
+            return len(d.tmux("s", "list-windows", "-t", "main").splitlines())
+
+        self.focus_sidebar()
+        d.type("N")
+        d.wait(lambda: "esc cancel" in d.sidebar(), "the new session screen")
+        d.type("l\x1b")
+        d.wait(lambda: "esc cancel" not in d.sidebar(), "the session list")
+        self.assertEqual(count(), 1)
+
+        d.type("Nljh")                       # model: default -> opus, permissions: default -> never ask
+        d.wait(lambda: "‹ Never ask ›" in d.sidebar() and "unchecked" in d.sidebar(), "the warning")
+        d.type("\n")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+        self.assertIn("args=[--model opus --permission-mode bypassPermissions]",
+                      d.tmux("s", "capture-pane", "-p", "-J", "-t", "main"))
+
+        self.focus_sidebar()
+        self.assertNotIn("never-ask", d.sidebar())
+        d.type("n")
+        d.wait(lambda: d.sidebar().count("○ api") == 3, "a third session")
+        self.assertIn("args=[]", d.tmux("s", "capture-pane", "-p", "-J", "-t", "main"))
+
     def focus_sidebar(self):
         def focused():
             return self.d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_active}").strip() == "1"
@@ -410,6 +437,69 @@ class EndToEnd(unittest.TestCase):
         self.focus_sidebar()
         d.type("c\x7f\x7f\x7f\n")
         d.wait(lambda: "●" not in d.sidebar(), "the cleared mark")
+
+    def test_split_view_side_by_side(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        d.type("\x1bn")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+        first, second = d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}").split()
+
+        def active_in(session):
+            return d.tmux("s", "display", "-p", "-t", session, "#{window_id}").strip()
+
+        def ui_panes():
+            return d.tmux("ui", "list-panes", "-t", "deck", "-F", "#{pane_index}").splitlines()
+
+        # Default 110-column window is too narrow for side-by-side panes.
+        self.focus_sidebar()
+        d.type("v")
+        d.wait(lambda: "too narrow" in d.sidebar(), "narrow-window refusal")
+        self.assertEqual(len(ui_panes()), 2)
+
+        # Widen the terminal and open the split on the selected second session.
+        d.tmux("outer", "resize-window", "-t", "outer", "-x", "140", "-y", "33")
+        d.wait(lambda: int(d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{window_width}").strip() or "0") >= 120,
+               "widened terminal")
+        d.type("v")
+        d.wait(lambda: len(ui_panes()) == 3, "the side-by-side split pane")
+        self.assertEqual(active_in("main-split"), second)
+
+        # Both panes accept typing independently.
+        d.type("right-msg\n")
+        d.wait(lambda: "right-msg" in d.tmux("s", "capture-pane", "-p", "-t", "main-split:" + second),
+               "typing into right split pane")
+        d.tmux("ui", "select-pane", "-t", "deck:0.1")
+        d.type("left-msg\n")
+        d.wait(lambda: "left-msg" in d.tmux("s", "capture-pane", "-p", "-t", "main:" + active_in("main")),
+               "typing into left pane")
+
+        # Option+1 switches the last-used pane (right pane after focusing it).
+        d.tmux("ui", "select-pane", "-t", "deck:0.2")
+        d.type("\x1b1")
+        d.wait(lambda: active_in("main-split") == first, "Option+1 switching the right split pane")
+
+        def has_split():
+            return "main-split" in d.tmux("s", "list-sessions", "-F", "#{session_name}").splitlines()
+
+        # deckrail reload cleans up the layout and main-split while keeping both sessions running.
+        d.type("q")
+        self.assertEqual(d.exit_code(), 0)
+        self.assertEqual(d.cli("reload").returncode, 0)
+        self.assertFalse(has_split())
+        self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 2)
+
+        # Reopen: split is closed; open again and close with v without ending either session.
+        d.open()
+        d.wait(lambda: d.sidebar().count("api") == 2 and len(ui_panes()) == 2, "clean reopen after reload")
+        self.focus_sidebar()
+        d.type("v")
+        d.wait(lambda: len(ui_panes()) == 3, "reopened split pane")
+        self.focus_sidebar()
+        d.type("v")
+        d.wait(lambda: len(ui_panes()) == 2, "closed split pane")
+        self.assertFalse(has_split())
+        self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 2)
 
 
 if __name__ == "__main__":
