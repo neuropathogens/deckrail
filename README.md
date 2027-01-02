@@ -142,7 +142,7 @@ Press `,` to change the name at the top, theme, width, key hints, Git branch dis
 
 To choose for one session only, press `N`. It starts from your settings, so `N` then `Enter` is the same as `n`, and your settings stay as they are. You can also choose the model there. `Esc` starts nothing.
 
-Settings are saved in `~/.config/deckrail/config.json`. You can add your own themes there, using [256-color numbers](https://en.wikipedia.org/wiki/ANSI_escape_code#8-bit) (`-1` keeps your terminal's color), then run `deckrail reload`:
+Settings are saved in `~/.config/deckrail/config.json`. You can add your own themes there, using [256-color numbers](https://en.wikipedia.org/wiki/ANSI_escape_code#8-bit) (`-1` keeps your terminal's color):
 
 ```json
 {
@@ -154,6 +154,8 @@ Settings are saved in `~/.config/deckrail/config.json`. You can add your own the
   }
 }
 ```
+
+Save the file and the sidebar applies it within a few seconds. If it has a mistake, such as a missing comma, the sidebar says so, keeps the last good settings and doesn't write to the file until you fix it. At startup, a file with a mistake is renamed to `config.json.broken` instead.
 
 The Option keys that work from anywhere can be changed too, for example when your keyboard layout or window manager needs one of them. Run `deckrail reload` afterwards:
 

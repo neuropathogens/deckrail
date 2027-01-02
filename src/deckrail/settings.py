@@ -46,6 +46,15 @@ def default_path():
     return os.path.join(base, "deckrail", "config.json")
 
 
+def stamp(path):
+    """What changes when the file does, or None when there isn't one to look at."""
+    try:
+        s = os.stat(path)
+    except OSError:
+        return None
+    return s.st_mtime_ns, s.st_size, s.st_ino  # the last one catches a file replaced by another
+
+
 def valid_starting_point(item):
     """Validate a saved starting point, including missing folders."""
     return (
@@ -108,38 +117,62 @@ def ignored(values):
 
 
 class Settings:
-    def __init__(self, path=None):
+    def __init__(self, path=None, rename=True):
         self.path = path or default_path()
         self.values = {}
-        self.warning = ""
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                self.values = json.load(f)
-            if not isinstance(self.values, dict):
-                raise ValueError("not an object")
-            names = ignored(self.values)
-            if names:
-                self.warning = ", ".join(names) + " ignored"
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError):
-            self.values = {}
+        self.warning = ""   # values that are ignored
+        self.error = ""     # why the file can't be read; it isn't written while this is set
+        self.seen = None    # stamp() of the file as last read or written
+        self.load()
+        if self.error:
             self.warning = "Can't read config.json"
-            try:  # keep it, so saving doesn't destroy what the user wrote
-                os.replace(self.path, self.path + ".broken")
-            except OSError:
-                pass
+            if rename:  # only right at startup: later on, someone may be typing in it
+                try:  # keep it, so saving doesn't destroy what the user wrote
+                    os.replace(self.path, self.path + ".broken")
+                    self.error = ""
+                except OSError:
+                    pass
+
+    def load(self):
+        """Read the file. One that is missing or has a mistake leaves the values as they were."""
+        seen = stamp(self.path)
+        try:
+            with open(self.path, encoding="utf-8-sig") as f:  # some editors add a BOM
+                values = json.load(f)
+            if not isinstance(values, dict):
+                raise ValueError("not an object")
+        except FileNotFoundError:
+            self.warning = self.error = ""
+        except (OSError, ValueError) as e:
+            self.error = ("config.json: error, line %d" % e.lineno if isinstance(e, json.JSONDecodeError)
+                          else "Can't read config.json")
+            if isinstance(e, OSError):
+                seen = False  # it may only be locked for a moment, so try again
+        else:
+            self.values, self.error = values, ""
+            names = ignored(values)
+            self.warning = ", ".join(names) + " ignored" if names else ""
+        self.seen = seen
+
+    def changed(self):
+        """Whether the file differs from what was last read or written here."""
+        return stamp(self.path) != self.seen
 
     def __getitem__(self, key):
         value = self.values.get(key)
         return value if valid(key, value) else DEFAULTS[key]
 
     def __setitem__(self, key, value):
+        """Save one key on top of what the file says now. A file with a mistake is left alone."""
+        self.load()
         self.values[key] = value
+        if self.error:
+            return
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         temp = self.path + ".tmp"
         with open(temp, "w", encoding="utf-8") as f:
             json.dump(self.values, f, indent=2, ensure_ascii=False)
+        self.seen = stamp(temp)  # the rename keeps it, so our own write doesn't count as a change
         os.replace(temp, self.path)
 
     def themes(self):

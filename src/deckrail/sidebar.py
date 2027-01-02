@@ -273,6 +273,8 @@ class Deck:
     def __init__(self, scr, settings=None):
         self.scr = scr
         self.settings = settings or Settings()
+        self.shown = self.settings.theme(), self.settings["width"]  # as last applied
+        self.refreshes = 0
         self.keys = shortcuts(self.settings["shortcuts"])[0]  # bound when the layout started
         self.editing = None     # row number on the settings screen, or None
         self.options = None     # choices on the new session screen, or None
@@ -313,6 +315,11 @@ class Deck:
 
     # ---- data -------------------------------------------------------------
     def refresh(self):
+        self.refreshes += 1
+        if not self.refreshes % 3:  # a few seconds apart
+            if self.settings.changed():
+                self.reread()
+            self.apply()  # also what a save has taken in from the file
         attached, extra = claude.discover(self.procs)
         pane_id = tmux.split_pane_id()
         split_win = tmux.split_window_id() if pane_id else ""
@@ -876,10 +883,31 @@ class Deck:
             self.restore_view_windows()
 
     # ---- settings screen --------------------------------------------------
+    def reread(self):
+        """Take in the file as it is now. False, saying why, when it can't be read."""
+        new = self.settings.changed()
+        self.settings.load()
+        if self.settings.error:
+            self.say(self.settings.error)
+        elif new and self.settings.warning:
+            self.say(self.settings.warning, 10)
+        return not self.settings.error
+
+    def apply(self):
+        """Redo what doesn't follow the settings by itself: the colors and the sidebar's width."""
+        theme, width = self.settings.theme(), self.settings["width"]
+        (old_theme, old_width), self.shown = self.shown, (theme, width)
+        if theme != old_theme:
+            self.paint()
+        if width != old_width:  # otherwise a width set by dragging stays
+            self.resize()
+
     def change(self, name, step):
+        if not self.reread():  # start from what the file says, and don't save over a mistake
+            return
         if name == "title":
             title = self.ask("Name", self.settings["title"])
-            if title is not None:
+            if title is not None and self.reread():  # it may have changed while typing
                 self.settings["title"] = title or "deckrail"
         elif name in ("hints", "branch", "notifications"):
             self.settings[name] = not self.settings[name]
@@ -890,10 +918,7 @@ class Deck:
             now = self.settings[name]
             i = options.index(now) if now in options else 0
             self.settings[name] = options[(i + step) % len(options)]
-            if name == "theme":
-                self.paint()
-            elif name == "width":
-                self.resize()
+        self.apply()
 
     def value(self, name):
         v = self.settings[name]
@@ -922,6 +947,9 @@ class Deck:
     def draw_settings(self):
         rows = [(name, label, self.value(name)) for name, label in SETTINGS]
         self.draw_choices("Settings", rows, self.editing, self.settings["permissions"], "setting", "esc done")
+        if self.settings.error:  # in place of the line about the keys
+            h, w = self.scr.getmaxyx()
+            self.put(h - 2, 0, self.fit(" " + self.settings.error, w - 1), self.c(3))
 
     def draw_choices(self, title, rows, selected, permissions, kind, keys):
         """A screen of (name, label, value) rows, with a note under the permissions."""
@@ -994,6 +1022,8 @@ class Deck:
                           "option", keys)
 
     def resize(self):
+        if tmux.WINDOWS and not self.layout:
+            return  # loop() does it once the layout is known
         width = str(self.settings["width"])
         if tmux.WINDOWS:  # psmux 3.4.0 counts in hundredths of the window, and includes the border
             width = str(round((self.settings["width"] + 1) * 100 / int(self.layout.split()[0])))
@@ -1244,6 +1274,8 @@ class Deck:
         if model not in MODELS or permissions not in PERMISSIONS:
             self.say("Invalid session options")
             return False
+        if not self.reread():  # as in change()
+            return False
         items = list(self.raw_starting_points())
         if any(valid_starting_point(item) and item["name"].casefold() == name.casefold()
                for item in items):
@@ -1267,11 +1299,25 @@ class Deck:
                  permissions=item["permissions"])
         return True
 
-    def rename_starting_point(self, index, name):
+    def reread_starting_point(self, index):
+        """reread(), then the entries and where the chosen one is now. None when it can't be changed."""
+        items = self.raw_starting_points()
+        if not 0 <= index < len(items) or not valid_starting_point(items[index]):
+            return None
+        chosen = items[index]
+        if not self.reread():
+            return None
         items = list(self.raw_starting_points())
+        if chosen not in items:  # edited or removed by hand
+            return self.say("It changed in config.json")
+        return items, items.index(chosen)
+
+    def rename_starting_point(self, index, name):
         name = name.strip()
-        if not name or not 0 <= index < len(items) or not valid_starting_point(items[index]):
+        found = name and self.reread_starting_point(index)
+        if not found:
             return False
+        items, index = found
         if any(i != index and valid_starting_point(item)
                and item["name"].casefold() == name.casefold()
                for i, item in enumerate(items)):
@@ -1283,9 +1329,10 @@ class Deck:
         return True
 
     def delete_starting_point(self, index):
-        items = list(self.raw_starting_points())
-        if not 0 <= index < len(items) or not valid_starting_point(items[index]):
+        found = self.reread_starting_point(index)
+        if not found:
             return False
+        items, index = found
         del items[index]
         self.settings["starting_points"] = items
         self.say("Starting point deleted")
@@ -1724,6 +1771,7 @@ class Deck:
         msg = self.msg if time.time() < self.msg_until else ""
         if not msg and self.waiting():
             msg = ("Close it in its window and it opens here" if tmux.WINDOWS else "Waiting for it to end") + ". Esc cancels"
+        msg = msg or self.settings.error
         wrapped = textwrap.wrap(msg, max(1, w - 2), break_on_hyphens=False)
         for n, t in enumerate(wrapped):
             self.put(base - len(wrapped) + n, 0, self.fit(" " + t, w - 1), self.c(3))
