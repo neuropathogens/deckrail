@@ -129,7 +129,7 @@ Press `,` to change the name at the top, theme, width, key hints, Git branch dis
 
 **The terminal title** shows how many sessions need you, such as `(2) deckrail`, so you can tell even when the window is behind others.
 
-**Desktop notifications** are off by default. Press `,` and turn them on to get an alert when another session starts waiting for you or finishes work. Each change sends one notification with the session name, so consider who can see your desktop. The current session stays quiet. Linux uses `notify-send` when installed, and macOS uses `osascript`. Windows uses the PowerShell 5.1 it comes with, so there the notification is from "Windows PowerShell". If you see none, check Settings > System > Notifications.
+**Desktop notifications** are off by default. Press `,` and turn them on to get an alert when another session starts waiting for you or finishes work. Each change sends one notification with the session name, so consider who can see your desktop. The current session stays quiet while the terminal has focus. If tmux reports that the terminal is unfocused, the open session and the second split view also send alerts. When focus cannot be determined, open sessions stay quiet. Linux uses `notify-send` when installed, and macOS uses `osascript`. Windows uses the PowerShell 5.1 it comes with, so there the notification is from "Windows PowerShell". If you see none, check Settings > System > Notifications.
 
 **New session permissions** sets Claude Code's permission mode for sessions you start or resume from deckrail:
 
