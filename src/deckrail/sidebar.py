@@ -88,6 +88,11 @@ PLAIN_HINTS = [plain_keys(t) for t in HINTS]
 PLAIN_HELP = [(title, [plain_keys(t) for t in lines]) for title, lines in HELP]
 
 
+def notification_visible(row, focused):
+    """Keep visible sessions quiet unless the terminal is known to be unfocused."""
+    return bool(row.get("active") or row.get("split")) and focused is not False
+
+
 def notify(name, waiting):
     """Keep names out of the script and slow or missing helpers out of the refresh loop."""
     text = ("Waiting for you: " if waiting else "Finished: ") + name.replace("\0", "")
@@ -369,10 +374,11 @@ class Deck:
                        if r["status"] == self.last.get(r["key"]) else now)
             for r in rows if r["status"] in NEEDS_YOU
         }
+        focused = tmux.client_focused() if self.settings["notifications"] else None
         for r in rows:
             before = self.last.get(r["key"])
             visible = r["active"] or r.get("split")
-            if self.settings["notifications"] and not visible and before is not None:
+            if self.settings["notifications"] and not notification_visible(r, focused) and before is not None:
                 if r["status"] in NEEDS_YOU and before not in NEEDS_YOU:
                     notify(r["name"], True)
                 elif before in WORKING and r["status"] in ("idle", "exited"):
