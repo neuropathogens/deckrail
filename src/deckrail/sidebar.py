@@ -1,4 +1,3 @@
-from deckrail.settings import valid_starting_point
 """The sidebar: a Slack-style list of Claude Code sessions."""
 import html
 import locale
@@ -12,7 +11,7 @@ import unicodedata
 
 from deckrail import claude, folders, restore, terminals, tmux, windows
 from deckrail.claude import NEEDS_YOU, WORKING
-from deckrail.settings import MODELS, PERMISSIONS, WIDTHS, Settings, shortcuts
+from deckrail.settings import MODELS, PERMISSIONS, WIDTHS, Settings, shortcuts, valid_starting_point
 from deckrail.settings import SHORTCUTS as DEFAULT_KEYS
 
 if tmux.WINDOWS:
