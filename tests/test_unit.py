@@ -1739,6 +1739,54 @@ class Rows(unittest.TestCase):
 
 
 class Notifications(unittest.TestCase):
+    def test_notify_command_runs_without_a_shell_with_event_environment(self):
+        proc = mock.Mock()
+        with mock.patch.object(sidebar.tmux, "WINDOWS", True), \
+                mock.patch.object(subprocess, "Popen", return_value=proc) as start, \
+                mock.patch.dict(os.environ, {"DECKRAIL_SESSION": "old", "DECKRAIL_EVENT": "old"}):
+            sidebar.run_notify_command(["helper", "--flag"], "Build\0", True)
+        proc.wait.assert_called_once_with(timeout=sidebar.COMMAND_TIMEOUT)
+        args, options = start.call_args
+        self.assertEqual(args, (["helper", "--flag"],))
+        self.assertEqual(options["env"]["DECKRAIL_SESSION"], "Build")
+        self.assertEqual(options["env"]["DECKRAIL_EVENT"], "waiting")
+        self.assertEqual({options[key] for key in ("stdin", "stdout", "stderr")}, {subprocess.DEVNULL})
+        self.assertFalse(options["shell"])
+        self.assertFalse(options["start_new_session"])
+
+    def test_notify_command_kills_a_timed_out_process(self):
+        proc = mock.Mock()
+        proc.wait.side_effect = [subprocess.TimeoutExpired("helper", 1), None]
+        with mock.patch.object(sidebar.tmux, "WINDOWS", True), \
+                mock.patch.object(subprocess, "Popen", return_value=proc):
+            sidebar.run_notify_command(["helper"], "Build", False, timeout=1)
+        proc.kill.assert_called_once_with()
+        self.assertEqual(proc.wait.call_args_list, [mock.call(timeout=1), mock.call(timeout=1)])
+
+    def test_configured_command_runs_for_unseen_transitions_without_desktop_setting(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.deck = sidebar.Deck(mock.Mock(), Settings(os.path.join(directory.name, "config.json")))
+        self.deck.settings.values["notify_command"] = ["notify-helper"]
+        windows = [window("@1", 1, label="Build")]
+        with mock.patch.object(sidebar, "notify_command") as notify_command:
+            self.deck_refresh(windows, "busy")
+            self.deck_refresh(windows, "waiting")
+            self.deck_refresh(windows, "busy")
+            self.deck_refresh(windows, "idle")
+        self.assertEqual(notify_command.call_args_list, [
+            mock.call(["notify-helper"], "Build", True),
+            mock.call(["notify-helper"], "Build", False),
+        ])
+
+    def deck_refresh(self, windows, status):
+        found = {1: {"tty": "ttys001", "kind": "interactive", "status": status}}
+        with mock.patch.object(claude, "live_sessions", return_value=found), \
+                mock.patch.object(tmux, "sessions", return_value=mock.Mock(
+                    stdout="\n".join(windows))), \
+                mock.patch.object(tmux, "ui"):
+            self.deck.refresh()
+
     def test_session_name_is_data_on_both_platforms(self):
         name = '- "two words" & <debug> $HOME'
         for platform in ("darwin", "linux"):

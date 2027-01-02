@@ -31,7 +31,7 @@ THEMES = {
 }
 
 DEFAULTS = {"title": "deckrail", "theme": "default", "permissions": "default", "width": 30,
-            "hints": True, "branch": False, "notifications": False,
+            "hints": True, "branch": False, "notifications": False, "notify_command": [],
             "sections": [], "collapsed": [], "themes": {}, "symbols": "unicode"}
 
 
@@ -41,6 +41,12 @@ def default_path():
 
 
 def valid(key, value):
+    if key == "notify_command":
+        if value is None:
+            return True
+        return (isinstance(value, list)
+                and all(isinstance(x, str) and x and "\0" not in x for x in value)
+                and (not value or bool(value[0].strip())))
     if type(value) is not type(DEFAULTS[key]):
         return False
     if key == "permissions":
@@ -79,6 +85,8 @@ class Settings:
                 pass
 
     def __getitem__(self, key):
+        if key not in self.values:
+            return DEFAULTS[key]
         value = self.values.get(key)
         return value if valid(key, value) else DEFAULTS[key]
 

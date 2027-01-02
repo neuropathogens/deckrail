@@ -111,6 +111,8 @@ Press `,` to change the name at the top, theme, width, key hints, Git branch dis
 
 **Desktop notifications** are off by default. Press `,` and turn them on to get an alert when another session starts waiting for you or finishes work. Each change sends one notification with the session name, so consider who can see your desktop. The current session stays quiet. Linux uses `notify-send` when installed, and macOS uses `osascript`. Windows uses the PowerShell 5.1 it comes with, so there the notification is from "Windows PowerShell". If you see none, check Settings > System > Notifications.
 
+To run your own notification helper, set `"notify_command"` in `config.json` to a list of command arguments, such as `["/path/to/helper", "--flag"]`. Deckrail starts it without a shell when another session starts waiting or finishes work, even if desktop notifications are off. It sets `DECKRAIL_SESSION` to the session name and `DECKRAIL_EVENT` to `waiting` or `finished`; the helper is stopped after 10 seconds.
+
 **New session permissions** sets Claude Code's permission mode for sessions you start or resume from deckrail:
 
 | Setting | What happens |
