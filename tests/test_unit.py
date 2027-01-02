@@ -1650,6 +1650,60 @@ class Status(unittest.TestCase):
 
 
 class Focus(unittest.TestCase):
+
+    def test_ghostty_focus(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "ok\n"
+            self.assertIs(
+                terminals.ghostty("/dev/ttys000"),
+                terminals.FocusResult.WINDOW_FOCUSED,
+            )
+            run.assert_called_once_with(
+                "osascript", "-e", terminals.GHOSTTY, "/dev/ttys000"
+            )
+
+    def test_ghostty_no_match(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "no\n"
+            self.assertIs(
+                terminals.ghostty("/dev/ttys999"),
+                terminals.FocusResult.NOT_FOUND,
+            )
+
+    def test_ghostty_script_failure(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run") as run:
+            run.return_value.returncode = 1
+            run.return_value.stdout = ""
+            self.assertIs(
+                terminals.ghostty("/dev/ttys000"),
+                terminals.FocusResult.NOT_FOUND,
+            )
+
+    def test_ghostty_skips_non_macos(self):
+        for platform in ("linux", "win32"):
+            with mock.patch.object(terminals.sys, "platform", platform), \
+                 mock.patch.object(terminals, "run") as run:
+                self.assertIs(
+                    terminals.ghostty("/dev/ttys000"),
+                    terminals.FocusResult.NOT_FOUND,
+                )
+                run.assert_not_called()
+
+    def test_ghostty_skips_empty_tty(self):
+        with mock.patch.object(terminals.sys, "platform", "darwin"), \
+             mock.patch.object(terminals, "run") as run:
+            self.assertIs(
+                terminals.ghostty(""),
+                terminals.FocusResult.NOT_FOUND,
+            )
+            run.assert_not_called()
+
+
     def test_first_terminal_that_answers_wins(self):
         with mock.patch.object(terminals, "TERMINALS", [lambda t: False, lambda t: t == "/dev/x"]), \
              mock.patch.object(terminals, "external_sockets", return_value=[]):

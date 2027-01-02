@@ -152,7 +152,30 @@ def kitty(tty):
     return FocusResult.NOT_FOUND
 
 
-TERMINALS = [apple_terminal, konsole, kitty]
+GHOSTTY = """on run argv
+if application "Ghostty" is not running then return "no"
+tell application "Ghostty"
+repeat with t in every terminal
+if tty of t is (item 1 of argv) then
+focus t
+return "ok"
+end if
+end repeat
+end tell
+return "no"
+end run"""
+
+
+def ghostty(tty):
+    if sys.platform != "darwin" or not tty:
+        return FocusResult.NOT_FOUND
+    result = run("osascript", "-e", GHOSTTY, tty)
+    if result.returncode == 0 and result.stdout.strip() == "ok":
+        return FocusResult.WINDOW_FOCUSED
+    return FocusResult.NOT_FOUND
+
+
+TERMINALS = [apple_terminal, ghostty, konsole, kitty]
 
 
 def focus_terminal(tty):
