@@ -36,6 +36,8 @@ def start():
         os.environ.pop(name, None)
     cwd = os.getcwd()
     if tmux.ui("has-session", "-t", "deck").returncode:
+        if not tmux.WINDOWS:
+            tmux.sessions("kill-session", "-t", tmux.SPLIT_SESSION)
         restore.offer()
         size = shutil.get_terminal_size((160, 45))
         for args in (["new-session", "-d", "-s", "deck", "-c", cwd, "-x", str(size.columns),
@@ -60,8 +62,8 @@ def start():
 def main_pane():
     """The right-hand side: a client of the server that owns the sessions."""
     while True:
-        if tmux.sessions("has-session", "-t", "main").returncode:
-            r = tmux.sessions("new-session", "-d", "-s", "main", "-c", os.getcwd(),
+        if tmux.sessions("has-session", "-t", tmux.MAIN_SESSION).returncode:
+            r = tmux.sessions("new-session", "-d", "-s", tmux.MAIN_SESSION, "-c", os.getcwd(),
                               *claude.command(Settings()))
             if r.returncode:
                 print("Could not start a session: " + r.stderr.strip())
@@ -69,8 +71,15 @@ def main_pane():
                 continue
             tmux.load_common("s")
             tmux.sessions("set", "-s", "copy-command", tmux.copy_command())
-        subprocess.call(tmux.command("s") + ["attach", "-t", "main"], env=tmux.clean_env())
+        subprocess.call(tmux.command("s") + ["attach", "-t", tmux.MAIN_SESSION], env=tmux.clean_env())
         time.sleep(1)
+
+
+def split_pane():
+    """Optional second session pane attached to the grouped split session."""
+    if tmux.WINDOWS or tmux.sessions("has-session", "-t", tmux.SPLIT_SESSION).returncode:
+        return 0
+    return subprocess.call(tmux.command("s") + ["attach", "-t", tmux.SPLIT_SESSION], env=tmux.clean_env())
 
 
 def log_path():
@@ -188,7 +197,8 @@ def go(name):
             print("  " + clean_text(str(w["name"])), file=sys.stderr)
         return 1
     chosen = clean_text(str(found[0]["name"]))
-    if tmux.sessions("select-window", "-t", found[0]["win"]).returncode:
+    # Name the session: with split view open, a bare window id can switch the other view.
+    if tmux.sessions("select-window", "-t", "%s:%s" % (tmux.MAIN_SESSION, found[0]["win"])).returncode:
         print("Could not switch to %s." % chosen, file=sys.stderr)
         return 1
     if tmux.ui("list-clients").stdout.strip():
@@ -221,6 +231,8 @@ def status(as_json=False):
 
 def reload():
     tmux.ui("kill-server")
+    if not tmux.WINDOWS:
+        tmux.sessions("kill-session", "-t", tmux.SPLIT_SESSION)
     print("Layout stopped, sessions still running. Run deckrail to reopen it.")
 
 
@@ -241,7 +253,7 @@ def stop(yes):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    internal = {"_sidebar": sidebar_pane, "_main": main_pane}
+    internal = {"_sidebar": sidebar_pane, "_main": main_pane, "_split": split_pane}
     if argv and argv[0] in internal:
         return internal[argv[0]]()
     p = argparse.ArgumentParser(prog="deckrail", description="Many Claude Code sessions in one terminal window.")

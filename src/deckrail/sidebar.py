@@ -49,7 +49,7 @@ HELP = [
         "e name x close t note", "* star  u mark unread", "m section  i bring in",
         "On section: x m u all",
         "J/K move down/up", "Esc clear / to session", ", settings   / search",
-        "q quit   S save .md",
+        "q quit  S save v split",
     ]),
     ("Settings", [
         "↑/k ↓/j  select", "←/h →/l Space change",
@@ -286,6 +286,7 @@ class Deck:
         self.procs = claude.Processes()
         self.msg, self.msg_until = "", 0
         self.active = None
+        self.split_active = None
         self.sections = []
         self.top = 0
         self.search = ""
@@ -298,6 +299,12 @@ class Deck:
     # ---- data -------------------------------------------------------------
     def refresh(self):
         attached, extra = claude.discover(self.procs)
+        pane_id = tmux.split_pane_id()
+        split_win = tmux.split_window_id() if pane_id else ""
+        if pane_id and not split_win:
+            tmux.ui("kill-pane", "-t", pane_id)
+            tmux.cleanup_split()
+        self.split_active = split_win or None
         rows = []
         snapshot = {}
         for w in attached:
@@ -307,6 +314,7 @@ class Deck:
                 section=STARRED if w["star"] else w["custom"] or ("Shells" if w["kind"] == "shell" else "Sessions"),
                 name=w["name"], mark=w["mark"], note=w["note"],
                 status="exited" if w["dead"] else (s or {}).get("status", ""), active=w["active"],
+                split=bool(split_win and w["win"] == split_win),
                 cwd=(s or {}).get("cwd"), sid=(s or {}).get("sessionId"))
             win = w["win"]
             if not w["dead"] and not w["job"] and w["kind"] != "shell":
@@ -315,8 +323,10 @@ class Deck:
                 elif win in self.remembered:
                     key, item = self.remembered[win]
                     snapshot[win] = (key, {"cwd": item["cwd"], "name": item["name"]})
-                if win in snapshot and w["note"]:
-                    snapshot[win][1]["note"] = w["note"]
+                if win in snapshot:  # what the person gave it, to be given back after a restart
+                    kept = {"note": w["note"], "star": w["star"], "section": w["custom"],
+                            "mark": w["mark"], "label": w["label"]}
+                    snapshot[win][1].update((k, v) for k, v in kept.items() if v)
             if self.settings["branch"] and s:
                 row["branch"] = self.git_branch(s.get("cwd"))
             rows.append(row)
@@ -346,14 +356,15 @@ class Deck:
         }
         for r in rows:
             before = self.last.get(r["key"])
-            if self.settings["notifications"] and not r["active"] and before is not None:
+            visible = r["active"] or r.get("split")
+            if self.settings["notifications"] and not visible and before is not None:
                 if r["status"] in NEEDS_YOU and before not in NEEDS_YOU:
                     notify(r["name"], True)
                 elif before in WORKING and r["status"] in ("idle", "exited"):
                     notify(r["name"], False)
-            if before in WORKING and r["status"] not in WORKING and not r["active"]:
+            if before in WORKING and r["status"] not in WORKING and not visible:
                 self.unread.add(r["key"])
-            if (r["active"] or r["status"] in WORKING) and r["key"] not in self.manual_unread:
+            if (visible or r["status"] in WORKING) and r["key"] not in self.manual_unread:
                 self.unread.discard(r["key"])
         self.last = {r["key"]: r["status"] for r in rows}
         self.unread &= set(self.last)
@@ -420,7 +431,7 @@ class Deck:
                 (i["key"] for i in self.nav if "header" not in i), None))
 
     def loud(self, r):
-        return r["active"] or r["key"] in self.unread or r["status"] in NEEDS_YOU
+        return r["active"] or r.get("split") or r["key"] in self.unread or r["status"] in NEEDS_YOU
 
     def plain_symbols(self):
         """Plain keyboard symbols: when chosen, or automatically on non-UTF-8 terminals."""
@@ -439,8 +450,74 @@ class Deck:
     def say(self, text, secs=4):
         self.msg, self.msg_until = text, time.time() + secs
 
+    def last_session_pane(self):
+        return tmux.ui("show", "-v", "-t", "deck", "@last_session_pane").stdout.strip() or "1"
+
     def to_main(self):
-        tmux.ui("select-pane", "-t", "deck:0.1")
+        target = "deck:0.2" if self.split_active and self.last_session_pane() == "2" else "deck:0.1"
+        tmux.ui("select-pane", "-t", target)
+
+    def window_width(self):
+        raw = tmux.ui("display", "-p", "-t", "deck:0.0", "#{window_width}").stdout.strip()
+        if raw.isdigit():
+            return int(raw)
+        if self.layout and self.layout.split()[0].isdigit():
+            return int(self.layout.split()[0])
+        return 0
+
+    def close_split(self):
+        """Close only the grouped second view; neither session window is ended."""
+        pane_id = tmux.ui("show", "-v", "-t", "deck", "@split_pane").stdout.strip()
+        if pane_id:
+            tmux.ui("kill-pane", "-t", pane_id)
+        tmux.cleanup_split()
+        self.split_active = None
+        self.say("Split view closed")
+
+    def toggle_split(self, r):
+        """Open the selected session side by side, switch it, or press again to close."""
+        if tmux.WINDOWS:
+            return self.say("Split view isn't supported on Windows")
+        if not r["win"]:
+            return self.say("Only sessions opened here")
+        pane_id = tmux.split_pane_id()
+        current_split = tmux.split_window_id() if pane_id else ""
+        if pane_id and not current_split:
+            tmux.ui("kill-pane", "-t", pane_id)
+            tmux.cleanup_split()
+        self.split_active = current_split or None
+        if current_split and r["win"] == current_split:
+            return self.close_split()
+        if current_split:
+            tmux.sessions("select-window", "-t", "%s:%s" % (tmux.SPLIT_SESSION, r["win"]))
+            tmux.ui("set", "-t", "deck", "@last_session_pane", "2")
+            self.split_active = r["win"]
+            self.unread.discard(r["key"])
+            self.manual_unread.discard(r["key"])
+            return self.to_main()
+        need = tmux.min_split_width(self.settings["width"])
+        have = self.window_width()
+        if have < need:
+            return self.say("Window too narrow for split (%d cols)" % need)
+        if tmux.sessions("has-session", "-t", tmux.SPLIT_SESSION).returncode:
+            created = tmux.sessions("new-session", "-d", "-t", tmux.MAIN_SESSION, "-s", tmux.SPLIT_SESSION)
+            if created.returncode:
+                return self.say("Could not open split view")
+        tmux.sessions("select-window", "-t", "%s:%s" % (tmux.SPLIT_SESSION, r["win"]))
+        main_cmd = tmux.program(sys.executable, os.path.join(tmux.HERE, "__main__.py"), "_split")
+        split = tmux.ui("split-window", "-h", "-P", "-F", "#{pane_id}", "-t", "deck:0.1",
+                        "-c", self.cwd(), *main_cmd)
+        pane_id = split.stdout.strip()
+        if split.returncode or not pane_id:
+            tmux.sessions("kill-session", "-t", tmux.SPLIT_SESSION)
+            return self.say("Could not open split view")
+        tmux.ui("set", "-t", "deck", "@split_pane", pane_id)
+        tmux.ui("set", "-t", "deck", "@last_session_pane", "2")
+        self.split_active = r["win"]
+        self.resize()
+        self.unread.discard(r["key"])
+        self.manual_unread.discard(r["key"])
+        tmux.ui("select-pane", "-t", pane_id)
 
     def cwd(self):
         """Where deckrail was last started from."""
@@ -448,13 +525,17 @@ class Deck:
         return path if os.path.isdir(path) else os.path.expanduser("~")
 
     def open_window(self, command, kind="claude", cwd=None, job=""):
-        r = tmux.sessions("new-window", "-t", "main:", "-c", cwd or self.cwd(), "-P", "-F", "#{window_id}", *command)
+        pane = self.last_session_pane() if self.split_active else "1"
+        session = tmux.target_session(bool(self.split_active), pane)
+        r = tmux.sessions("new-window", "-t", session + ":", "-c", cwd or self.cwd(), "-P", "-F", "#{window_id}", *command)
         win = r.stdout.strip()
         if r.returncode or not win:
             return self.say("Could not open it")
         tmux.sessions("set", tmux.SCOPE, "-t", win, "@kind", kind)
         if job:
             tmux.sessions("set", tmux.SCOPE, "-t", win, "@job", job)
+        if session == tmux.SPLIT_SESSION:
+            self.split_active = win
         self.cursor = win
         self.to_main()
         return win
@@ -596,7 +677,9 @@ class Deck:
             if not win:
                 return self.stop_bringing("It didn't open here")
             if s.get("name") and s.get("nameSource") != "derived":
-                tmux.sessions("set", tmux.SCOPE, "-t", win, "@label", self.bringing["name"])
+                # A name Claude Code chose is carried over for now, but not saved as the person's own.
+                option = "@label" if s.get("nameSource") == "user" else "@carried"
+                tmux.sessions("set", tmux.SCOPE, "-t", win, option, self.bringing["name"])
             self.bringing.update(win=win, until=now + RESUME_TIMEOUT)
         elif now > self.bringing["until"]:
             if tmux.WINDOWS:
@@ -726,6 +809,13 @@ class Deck:
         closed = self.settings["collapsed"]
         self.settings["collapsed"] = [s for s in closed if s != name] if name in closed else closed + [name]
 
+    def restore_view_windows(self):
+        """Re-select each view's window explicitly after a swap so grouped sessions stay put."""
+        if self.active:
+            tmux.sessions("select-window", "-t", "%s:%s" % (tmux.MAIN_SESSION, self.active))
+        if self.split_active:
+            tmux.sessions("select-window", "-t", "%s:%s" % (tmux.SPLIT_SESSION, self.split_active))
+
     def shift(self, item, step):
         """Move a section, or a session within its section, up or down."""
         if "header" in item:
@@ -742,8 +832,7 @@ class Deck:
             return self.say("Only sessions opened here")
         if 0 <= i + step < len(group):
             tmux.sessions("swap-window", "-d", "-s", item["win"], "-t", group[i + step]["win"])
-            if self.active:
-                tmux.sessions("select-window", "-t", self.active)
+            self.restore_view_windows()
 
     def release(self, y):
         """The button came up: open the pressed session, or drop it if the pointer is on another row."""
@@ -787,8 +876,8 @@ class Deck:
         step = 1 if j > i else -1
         for n in range(i + step, j + step, step):
             tmux.sessions("swap-window", "-d", "-s", r["win"], "-t", group[n])
-        if i != j and self.active:
-            tmux.sessions("select-window", "-t", self.active)
+        if i != j:
+            self.restore_view_windows()
 
     # ---- settings screen --------------------------------------------------
     def change(self, name, step):
@@ -915,7 +1004,9 @@ class Deck:
         self.unread.discard(r["key"])
         self.manual_unread.discard(r["key"])
         if r["win"]:
-            tmux.sessions("select-window", "-t", r["win"])
+            pane = self.last_session_pane() if self.split_active else "1"
+            session = tmux.target_session(bool(self.split_active), pane)
+            tmux.sessions("select-window", "-t", "%s:%s" % (session, r["win"]))
             self.to_main()
         elif r["section"] == "Background":
             self.open_window(tmux.program(claude.executable(), "attach", r["job"]), job=r["job"])
@@ -1170,7 +1261,7 @@ class Deck:
             self.rename_section(r["header"])
         elif r and "header" in r and c in ("x", "m", "u"):
             self.section_key(r["header"], c)
-        elif r and "header" in r and isinstance(c, str) and c in "*dcbtSi":
+        elif r and "header" in r and isinstance(c, str) and c in "*dcbtvSi":
             self.say("Choose a session first")
         elif c in ("*", "m", "c", "t") and r:
             if not r["win"]:
@@ -1208,6 +1299,8 @@ class Deck:
                 self.new(cwd)
         elif c == "b" and r:
             self.branch(r)
+        elif c == "v" and r:
+            self.toggle_split(r)
         elif c == "S" and r:
             self.save_conversation(r)
         elif c == "i" and r:
@@ -1404,6 +1497,8 @@ class Deck:
             attr = self.c(7) | curses.A_BOLD if self.loud(item) else self.c(6)
             if item["active"]:
                 attr, sa = self.c(5) | curses.A_BOLD, self.c(5) | curses.A_BOLD
+            elif item.get("split"):
+                attr, sa = self.c(5), self.c(5)
             if self.focused and item["key"] == self.cursor:
                 attr = sa = curses.A_REVERSE
             num = str(val + 1) if val < 9 else " "
@@ -1425,7 +1520,8 @@ class Deck:
             else:
                 name = self.fit(item["name"], name_room)
             self.put(y, name_x, name, attr)
-            self.put(y, w - 4, " " + num + " ", attr if item["active"] or attr == curses.A_REVERSE else self.c(1))
+            self.put(y, w - 4, " " + num + " ",
+                     attr if item["active"] or item.get("split") or attr == curses.A_REVERSE else self.c(1))
         base = h - len(help_rows)
         msg = self.msg if time.time() < self.msg_until else ""
         if not msg and self.waiting():
