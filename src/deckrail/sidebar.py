@@ -11,7 +11,8 @@ import unicodedata
 
 from deckrail import claude, folders, restore, terminals, tmux, windows
 from deckrail.claude import NEEDS_YOU, WORKING
-from deckrail.settings import MODELS, PERMISSIONS, WIDTHS, Settings
+from deckrail.settings import MODELS, PERMISSIONS, WIDTHS, Settings, shortcuts
+from deckrail.settings import SHORTCUTS as DEFAULT_KEYS
 
 if tmux.WINDOWS:
     from deckrail import wincurses as curses
@@ -20,7 +21,7 @@ else:
 
 SEP = claude.SEP
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-SHORTCUTS = "123456789n/"
+SHORTCUTS = "123456789n/"  # the codes ui.conf and cli.shortcut_bindings() send, whatever the keys are
 ESCAPE_TIMEOUT = 25
 END_TIMEOUT = 10        # seconds another window's session gets to end
 CLOSE_TIMEOUT = 300     # seconds to close it by hand, where deckrail can't end it
@@ -37,12 +38,21 @@ MARK_COLORS = {
 }
 STARRED = "Starred"
 BUILT_IN = ["Sessions", "Shells", "Background", "Other windows"]
-HINTS = ["\u23251-9 switch  \u2325n new", "\u2325s sidebar", "\u2191\u2193 \u23ce open  e rename  / find", "n new  f folder  r resume",
+
+
+def shortcut_rows(rows, keys):
+    """Lines that show the Option keys in use. Shortcuts that are off are left out."""
+    lines = ("  ".join(text.replace("KEY", keys[name]) for name, text in row if keys[name] != "off") for row in rows)
+    return [line for line in lines if line]
+
+
+SHORTCUT_HINTS = [[("sessions", "⌥1-9 switch"), ("new", "⌥KEY new")], [("focus", "⌥KEY sidebar")]]
+SHORTCUT_HELP = [[("sessions", "⌥1-9 switch session")], [("new", "⌥KEY new"), ("find", "⌥KEY find")],
+                 [("focus", "⌥KEY   toggle focus")]]
+HINTS = [*shortcut_rows(SHORTCUT_HINTS, DEFAULT_KEYS), "\u2191\u2193 \u23ce open  e rename  / find", "n new  f folder  r resume",
          "s shell  x close  q quit", "* star  m section  J/K move", ", settings  u unread  ? help"]
 HELP = [
-    ("Anywhere", [
-        "⌥1-9 switch session", "⌥n new  ⌥/ find", "⌥s   toggle focus",
-    ]),
+    ("Anywhere", shortcut_rows(SHORTCUT_HELP, DEFAULT_KEYS)),
     ("Sidebar", [
         "↑/k ↓/j select  w next", "Enter open  1-9 switch", "Space select/toggle",
         "b copy c mark r resume", "n new d same f pick", "N pick model P saved",
@@ -263,6 +273,7 @@ class Deck:
     def __init__(self, scr, settings=None):
         self.scr = scr
         self.settings = settings or Settings()
+        self.keys = shortcuts(self.settings["shortcuts"])[0]  # bound when the layout started
         self.editing = None     # row number on the settings screen, or None
         self.options = None     # choices on the new session screen, or None
         self.option_row = 0
@@ -1553,10 +1564,24 @@ class Deck:
         except curses.error:
             return 0
 
+    def shortcut_lines(self, rows, plain):
+        """Like the same lines in HINTS and HELP, with the keys from the settings."""
+        lines = shortcut_rows(rows, self.keys)
+        return [t.replace("⌥", "Alt+") for t in lines] if plain or tmux.WINDOWS else lines
+
+    def hints(self, plain):
+        rest = (PLAIN_HINTS if plain else HINTS)[len(SHORTCUT_HINTS):]
+        return self.shortcut_lines(SHORTCUT_HINTS, plain) + rest
+
+    def help_text(self, plain):
+        (title, _), *rest = PLAIN_HELP if plain else HELP
+        lines = self.shortcut_lines(SHORTCUT_HELP, plain)
+        return [(title, lines), *rest] if lines else rest
+
     def draw_help(self, h, w):
         plain = self.plain_symbols()
         rows = []
-        for title, lines in PLAIN_HELP if plain else HELP:
+        for title, lines in self.help_text(plain):
             rows.append((title, self.c(7) | curses.A_BOLD))
             rows.extend((line, self.c(1)) for line in lines)
         # Keep the controls visible while scrolling, unless only one row fits.
@@ -1627,7 +1652,7 @@ class Deck:
                 lines.append(new)
         if new not in lines:
             lines += [(None, ""), new]
-        help_rows = (PLAIN_HINTS if plain else HINTS) if h > 24 and self.settings["hints"] else []
+        help_rows = self.hints(plain) if h > 24 and self.settings["hints"] else []
         has_marks = w - 7 > 5 and any(r.get("mark") for r in self.rows)
         room = max(1, h - 2 - len(help_rows) - 1)
         limit = max(0, len(lines) - room)

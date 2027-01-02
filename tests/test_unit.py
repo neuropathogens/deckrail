@@ -4,6 +4,7 @@ import io
 import json
 import ntpath
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -13,7 +14,7 @@ import time
 import unittest
 from unittest import mock
 
-from deckrail import claude, cli, folders, restore, sidebar, terminals, tmux, wincurses, windows
+from deckrail import claude, cli, folders, restore, settings, sidebar, terminals, tmux, wincurses, windows
 from deckrail.settings import PERMISSIONS, Settings
 
 
@@ -948,7 +949,7 @@ class Doctor(unittest.TestCase):
              mock.patch.object(tmux, "ui", side_effect=AssertionError("doctor must not use tmux sessions")), \
              mock.patch.object(tmux, "sessions", side_effect=AssertionError("doctor must not use tmux sessions")):
             status = cli.main(["doctor"])
-        self.assertEqual(len(out.getvalue().splitlines()), 4)
+        self.assertEqual(len(out.getvalue().splitlines()), 5)
         for call in run.call_args_list:
             self.assertEqual(call.args, ("tmux", "-V"))
         return status, out.getvalue()
@@ -963,6 +964,26 @@ class Doctor(unittest.TestCase):
         self.assertIn("OK sidebar.log:", out)
         self.assertFalse(os.path.exists(self.config_dir))
         self.assertFalse(os.path.exists(self.state_dir))
+
+    def test_shows_the_shortcuts_in_use(self):
+        option = "Alt+" if tmux.WINDOWS else "Option+"
+        self.assertIn("OK shortcuts: new {0}n, find {0}/, focus {0}s, sessions {0}1-9\n".format(option),
+                      self.run_doctor()[1])
+        os.makedirs(self.config_dir)
+        for text, shown, problem in (
+                ('{"shortcuts": {"new": "g", "find": "off", "sessions": "off"}}',
+                 "new {0}g, find off, focus {0}s, sessions off", ""),
+                ('{"shortcuts": {"new": "b"}, "width": 1}',
+                 "new {0}n, find {0}/, focus {0}s, sessions {0}1-9", "width, shortcuts.new"),
+                ('{"shortcuts": 1}', "new {0}n, find {0}/, focus {0}s, sessions {0}1-9", "shortcuts"),
+                ("[]", "new {0}n, find {0}/, focus {0}s, sessions {0}1-9", "")):
+            with self.subTest(text=text):
+                with open(self.config, "w") as f:
+                    f.write(text)
+                _, out = self.run_doctor()
+                self.assertIn("OK shortcuts: " + shown.format(option) + "\n", out)
+                if problem:
+                    self.assertIn("FAIL config.json: invalid settings: " + problem + " (", out)
 
     def test_all_problems_reported_without_changes(self):
         os.unlink(os.path.join(self.bin, "tmux" + self.exe))
@@ -2436,6 +2457,93 @@ class Preferences(unittest.TestCase):
             s["permissions"] = "auto"
             self.assertEqual(claude.command(s, "--resume"),
                              tmux.program("/my apps/claude", "--permission-mode", "auto", "--resume"))
+
+
+class ChosenShortcuts(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path = d.name + "/config.json"
+
+    def load(self, chosen):
+        with open(self.path, "w") as f:
+            json.dump({"shortcuts": chosen}, f)
+        return Settings(self.path)
+
+    def check(self, chosen, expected, ignored=()):
+        keys, names = settings.shortcuts(chosen)
+        self.assertEqual(keys, {**settings.SHORTCUTS, **expected})
+        self.assertEqual(names, list(ignored))
+        warning = ", ".join("shortcuts." + n for n in ignored)
+        self.assertEqual(self.load(chosen).warning, warning + " ignored" if ignored else "")
+
+    def test_defaults_match_the_bindings_in_ui_conf(self):
+        self.check({}, {})
+        self.assertEqual(cli.shortcut_bindings(settings.SHORTCUTS), [])
+        with open(os.path.join(tmux.HERE, "ui.conf"), encoding="utf-8") as f:
+            conf = f.read()
+        bound = re.findall(r"^bind -n M-(\S) ", conf, re.M)
+        self.assertEqual(sorted(bound), sorted("123456789" + "".join(
+            settings.SHORTCUTS[n] for n in ("new", "find", "focus"))))
+
+    def test_changed_and_turned_off(self):
+        self.check({"new": "g", "find": "off"}, {"new": "g", "find": "off"})
+        self.check({"new": "N", "focus": ";"}, {"new": "N", "focus": ";"})
+        self.check({"new": "1", "sessions": "off"}, {"new": "1", "sessions": "off"})
+        everything = dict.fromkeys(settings.SHORTCUTS, "off")
+        self.check(everything, everything)
+
+    def test_refused_keys(self):
+        for key in [*"bdfmoptvwyBF[]19", "", "gg", " ", "\t", "é", "⌥", 5, None, True, ["g"], {}]:
+            with self.subTest(key=key):
+                self.check({"new": key}, {}, ["new"])
+        for value in ("1-9", "", True, None, []):
+            with self.subTest(sessions=value):
+                self.check({"sessions": value}, {}, ["sessions"])
+        self.assertEqual(self.load(["g"]).warning, "shortcuts ignored")
+
+    def test_the_same_key_twice(self):
+        self.check({"new": "g", "find": "g"}, {}, ["new", "find"])
+        # focus isn't chosen here, but its default is taken.
+        self.check({"new": "s"}, {}, ["new"])
+        # new goes back to n, which then clashes with find.
+        self.check({"new": "s", "find": "n"}, {}, ["new", "find"])
+        self.check({"new": "g", "find": "g", "focus": "/"}, {}, ["new", "find", "focus"])
+        # These don't clash in the end.
+        self.check({"new": "s", "focus": "n"}, {"new": "s", "focus": "n"})
+        self.check({"new": "s", "focus": "off"}, {"new": "s", "focus": "off"})
+        self.check({"new": "off", "find": "off"}, {"new": "off", "find": "off"})
+
+    def test_bindings_keep_the_codes_sent_to_the_sidebar(self):
+        keys = settings.shortcuts({"new": "g", "find": "off", "focus": ";", "sessions": "off"})[0]
+        for on_windows, semicolon in ((False, "M-\\;"), (True, "M-;")):
+            with self.subTest(windows=on_windows), mock.patch.object(tmux, "WINDOWS", on_windows):
+                self.assertEqual(cli.shortcut_bindings(keys), [
+                    ["unbind", "-n", "M-n"], ["unbind", "-n", "M-/"], ["unbind", "-n", "M-s"],
+                    *(["unbind", "-n", "M-" + c] for c in "123456789"),
+                    ["bind", "-n", "M-g", "send-keys", "-t", "deck:0.0", "Escape", "n"],
+                    ["bind", "-n", semicolon, "if", "-F", "#{pane_at_left}", "select-pane -R", "select-pane -L"]])
+        # A key can move to one that another shortcut gave up, so every unbind comes first.
+        swapped = cli.shortcut_bindings(settings.shortcuts({"new": "s", "focus": "n"})[0])
+        self.assertEqual([c[0] for c in swapped], ["unbind", "unbind", "bind", "bind"])
+
+    def test_hints_and_help_show_the_keys_in_use(self):
+        option = "Alt+" if tmux.WINDOWS else "⌥"
+        default = sidebar.Deck(mock.Mock(), self.load({}))
+        self.assertEqual(default.hints(False), sidebar.HINTS)
+        self.assertEqual(default.hints(True), sidebar.PLAIN_HINTS)
+        self.assertEqual(default.help_text(False), sidebar.HELP)
+        self.assertEqual(default.help_text(True), sidebar.PLAIN_HELP)
+
+        deck = sidebar.Deck(mock.Mock(), self.load({"new": "g", "find": "off", "sessions": "off"}))
+        self.assertEqual(deck.hints(False), [option + "g new", option + "s sidebar", *sidebar.HINTS[2:]])
+        self.assertEqual(deck.hints(True)[:2], ["Alt+g new", "Alt+s sidebar"])
+        self.assertEqual(deck.help_text(False),
+                         [("Anywhere", [option + "g new", option + "s   toggle focus"]), *sidebar.HELP[1:]])
+
+        off = sidebar.Deck(mock.Mock(), self.load(dict.fromkeys(settings.SHORTCUTS, "off")))
+        self.assertEqual(off.hints(False), sidebar.HINTS[2:])
+        self.assertEqual(off.help_text(False), sidebar.HELP[1:])
 
 
 class OptionKeys(unittest.TestCase):
