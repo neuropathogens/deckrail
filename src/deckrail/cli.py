@@ -266,11 +266,26 @@ def reload():
     print("Layout stopped, sessions still running. Run deckrail to reopen it.")
 
 
+def stop_details():
+    """Describe active work in the windows stop will actually close."""
+    try:
+        windows, _ = claude.discover(claude.Processes())
+        statuses = [str(w["session"].get("status")) for w in windows
+                    if not w["dead"] and w["kind"] != "shell" and w["session"] is not None]
+    except Exception:
+        # The status files are optional. A failed lookup must not prevent stopping.
+        return ""
+    working = sum(s in claude.WORKING for s in statuses)
+    waiting = sum(s in claude.NEEDS_YOU for s in statuses)
+    parts = ["%d %s" % (n, label) for n, label in ((working, "working"), (waiting, "waiting")) if n]
+    return " (%s)" % ", ".join(parts) if parts else ""
+
+
 def stop(yes):
     count = len(tmux.sessions("list-windows", "-t", "main").stdout.splitlines())
     if count and not yes:
         try:
-            answer = input("End %d open session%s? y/n " % (count, "" if count == 1 else "s"))
+            answer = input("End %d open session%s%s? y/n " % (count, "" if count == 1 else "s", stop_details()))
         except EOFError:
             answer = ""
         if not answer.lower().startswith("y"):

@@ -2470,6 +2470,52 @@ class OptionKeys(unittest.TestCase):
                 new.assert_called_once_with(target)
 
 
+class Stop(unittest.TestCase):
+    def test_question_counts_only_running_deckrail_sessions(self):
+        for statuses, detail in [
+            (["idle"], ""),
+            (["busy", "busy"], " (2 working)"),
+            (["waiting", "blocked"], " (2 waiting)"),
+            (["busy", "blocked"], " (1 working, 1 waiting)"),
+            ([None, "busy"], " (1 working)"),
+        ]:
+            with self.subTest(statuses=statuses):
+                windows = [dict(dead=False, kind="claude", session={"status": s} if s else {})
+                           for s in statuses]
+                windows.extend([dict(dead=False, kind="shell", session={"status": "busy"}),
+                                dict(dead=True, kind="claude", session={"status": "blocked"}),
+                                dict(dead=False, kind="claude", session=None)])
+                extra = [dict(session={"status": "waiting"})]
+                with mock.patch.object(cli, "tmux") as server, \
+                     mock.patch.object(claude, "discover", return_value=(windows, extra)), \
+                     mock.patch("builtins.input", return_value="n") as ask:
+                    server.sessions.return_value.stdout = "window\n" * len(windows)
+                    self.assertEqual(cli.stop(False), 1)
+                    ask.assert_called_once_with("End %d open sessions%s? y/n " % (len(windows), detail))
+                    server.ui.assert_not_called()
+                    server.sessions.assert_called_once_with("list-windows", "-t", "main")
+
+    def test_can_confirm_when_discovery_fails(self):
+        with mock.patch.object(cli, "tmux") as server, \
+             mock.patch.object(claude, "discover", side_effect=OSError), \
+             mock.patch("builtins.input", return_value="y") as ask, mock.patch.object(restore, "save") as save:
+            server.sessions.return_value.stdout = "window\n"
+            self.assertEqual(cli.stop(False), 0)
+            ask.assert_called_once_with("End 1 open session? y/n ")
+            server.ui.assert_called_once_with("kill-server")
+            self.assertEqual(server.sessions.call_args, mock.call("kill-server"))
+            save.assert_called_once_with({})
+
+    def test_yes_skips_question_and_status_lookup(self):
+        with mock.patch.object(cli, "tmux") as server, mock.patch.object(claude, "discover") as discover, \
+             mock.patch("builtins.input") as ask, mock.patch.object(restore, "save"):
+            server.sessions.return_value.stdout = "window\n"
+            self.assertEqual(cli.stop(True), 0)
+            discover.assert_not_called()
+            ask.assert_not_called()
+            server.ui.assert_called_once_with("kill-server")
+
+
 class Status(unittest.TestCase):
     def run_status(self, windows, sessions, as_json=False, returncode=0, stderr=""):
         found = {s["pid"]: dict({"tty": "ttys001", "kind": "interactive", "entrypoint": "cli"}, **s) for s in sessions}
@@ -3257,6 +3303,7 @@ class SplitViewTests(unittest.TestCase):
 
         with mock.patch.object(cli.tmux, "sessions") as sess, \
                 mock.patch.object(cli.tmux, "ui"), \
+                mock.patch.object(claude, "discover", return_value=([], [])), \
                 mock.patch.object(restore, "save"), \
                 mock.patch("builtins.input", return_value="n") as ask:
             sess.return_value = mock.Mock(stdout="@1\n@2\n")
