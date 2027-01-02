@@ -18,7 +18,7 @@ else:
 
 SEP = claude.SEP
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-SHORTCUTS = "123456789n"
+SHORTCUTS = "123456789n`"
 ESCAPE_TIMEOUT = 25
 MARK_COLORS = {
     "red": (196, 1),
@@ -32,11 +32,12 @@ MARK_COLORS = {
 }
 STARRED = "Starred"
 BUILT_IN = ["Sessions", "Shells", "Background", "Other windows"]
-HINTS = ["\u23251-9 switch  \u2325n new", "\u2325s sidebar", "\u2191\u2193 \u23ce open  e rename  / find", "n new  f folder  r resume",
+HINTS = ["\u23251-9 switch  \u2325n new", "\u2325s sidebar  \u2325` back", "\u2191\u2193 \u23ce open  e rename  / find", "n new  f folder  r resume",
          "s shell  x close  q quit", "* star  m section  J/K move", ", settings  u unread  ? help"]
 HELP = [
     ("Anywhere", [
         "⌥1-9 switch session", "⌥n   new session", "⌥s   toggle focus",
+        "⌥`   prev session",
     ]),
     ("Sidebar", [
         "↑/k ↓/j select  w next", "Enter open  b copy", "Space select/toggle",
@@ -225,6 +226,7 @@ class Deck:
         self.manual_unread = set()
         self.selected = set()
         self.last = {}          # key -> previous status
+        self.history = []       # session keys in the order they became active, most recent last
         self.waiting_since = {} # key -> monotonic time when its current attention status began
         self.titled = None      # number of waiting sessions in the terminal title
         self.branch_cache = {}  # cwd -> (time, branch)
@@ -283,6 +285,11 @@ class Deck:
         rows.sort(key=lambda r: self.sections.index(r["section"]))
 
         self.active = next((r["key"] for r in rows if r["active"]), None)
+        if self.active:
+            if not self.history or self.history[-1] != self.active:
+                self.history.append(self.active)
+            keys = {r["key"] for r in rows}
+            self.history = [k for k in self.history if k in keys]
         now = time.monotonic()
         self.waiting_since = {
             r["key"]: (self.waiting_since.get(r["key"], now)
@@ -640,6 +647,17 @@ class Deck:
         tmux.ui("set-hook", "-g", "window-resized", 'resize-pane -t deck:0.0 -x ' + width)
         tmux.ui("resize-pane", "-t", "deck:0.0", "-x", width)
 
+    def jump_back(self):
+        """Go to the session that was active before this one, toggling on repeat."""
+        for key in reversed(self.history):
+            if key == self.active:
+                continue
+            row = next((r for r in self.rows if r["key"] == key), None)
+            if row is not None:
+                self.activate(row)
+                return
+        self.say("Nothing to go back to")
+
     def activate(self, r):
         if self.searching:
             self.search = ""
@@ -900,6 +918,8 @@ class Deck:
                 self.set_mark(r)
         elif c in ("\n", "\r", curses.KEY_ENTER) and r:
             self.activate(r)
+        elif c == "`" and target == "`":
+            self.jump_back()
         elif isinstance(c, str) and c in "123456789" and int(c) <= len(self.rows):
             self.activate(self.rows[int(c) - 1])
         elif c == "n":

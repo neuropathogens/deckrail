@@ -687,7 +687,7 @@ class Rows(unittest.TestCase):
         self.deck.settings["hints"] = False
         self.deck.key("?")
         lines = self.help_lines()
-        self.assertIn("Esc closes help", lines[0])
+        self.assertIn("Esc back", lines[0])
         self.assertIn("u mark unread", "\n".join(lines))
         self.assertIn("c mark", "\n".join(lines))
         self.assertIn("d same", "\n".join(lines))
@@ -696,7 +696,10 @@ class Rows(unittest.TestCase):
         self.assertIn("J/K move down/up", lines)
         self.assertIn("Space select/toggle", lines)
         self.assertIn("Esc clear / to session", lines)
-        self.assertIn("Esc or , or q  back", lines)
+        # The help is one row taller than the small sidebar now, so the
+        # last line sits one scroll down.
+        self.deck.key("j")
+        self.assertIn("Esc or , or q  back", self.help_lines())
         self.assertNotIn("…", "".join(lines))
         with mock.patch.object(self.deck, "to_main") as focus:
             self.deck.key("\x1b")
@@ -711,7 +714,11 @@ class Rows(unittest.TestCase):
         self.assertEqual(self.help_lines(10)[-1], "Esc or , or q  back")
         self.deck.key("k")
         self.assertNotIn("Esc or , or q  back", self.help_lines(10))
-        self.assertEqual(self.help_lines()[1], "Anywhere")
+        # At full height only a one-row scroll margin remains.
+        self.assertEqual(
+            self.help_lines()[1],
+            "Alt+1-9 switch session" if tmux.WINDOWS else "⌥1-9 switch session",
+        )
 
     def test_help_consumes_keys_and_returns_to_settings(self):
         self.deck.key(",")
@@ -1426,6 +1433,38 @@ class Rows(unittest.TestCase):
         self.refresh(windows, [])
         self.assertEqual(self.deck.sections, ["Sessions", "Work"])
 
+    def test_jump_back_toggles_between_sessions(self):
+        a = window("@1", 1, active="1", label="a")
+        b = window("@2", 2, label="b")
+        self.refresh([a, b], [])
+        self.refresh([window("@1", 1, label="a"), window("@2", 2, active="1", label="b")], [])
+        with mock.patch.object(self.deck, "activate") as activate:
+            self.deck.key("\x1b`")
+        activate.assert_called_once()
+        self.assertEqual(activate.call_args.args[0]["key"], "@1")
+
+        self.refresh([a, b], [])
+        with mock.patch.object(self.deck, "activate") as activate:
+            self.deck.key("\x1b`")
+        activate.assert_called_once()
+        self.assertEqual(activate.call_args.args[0]["key"], "@2")
+
+    def test_jump_back_skips_closed_sessions_and_says_when_nothing_left(self):
+        self.refresh([window("@1", 1, active="1", label="a"), window("@2", 2, label="b")], [])
+        self.refresh([window("@1", 1, label="a"), window("@2", 2, active="1", label="b")], [])
+        # @2 closes while @3 is active: history must not offer it again.
+        self.refresh([window("@1", 1, label="a"), window("@3", 3, active="1", label="c")], [])
+        with mock.patch.object(self.deck, "activate") as activate:
+            self.deck.key("\x1b`")
+        activate.assert_called_once()
+        self.assertEqual(activate.call_args.args[0]["key"], "@1")
+
+        self.refresh([window("@3", 3, active="1", label="c")], [])
+        with mock.patch.object(self.deck, "activate") as activate:
+            self.deck.key("\x1b`")
+        activate.assert_not_called()
+        self.assertEqual(self.deck.msg, "Nothing to go back to")
+
     def test_new_sections_get_their_usual_place(self):
         self.assertEqual(sidebar.ordered(["Sessions", "Work", "Starred", "Shells"], ["Shells", "Sessions"]),
                          ["Starred", "Work", "Shells", "Sessions"])
@@ -1722,6 +1761,15 @@ class OptionKeys(unittest.TestCase):
         for bad in ("\x1b", "\x1b0", "\x1bx", "\x1b12", "", None, sidebar.curses.KEY_DOWN):
             with self.subTest(bad=bad):
                 self.assertIsNone(sidebar.shortcut_key(bad))
+
+    def test_shortcut_key_recognizes_option_backtick(self):
+        self.assertEqual(sidebar.shortcut_key("\x1b`"), "`")
+        self.assertIsNone(sidebar.shortcut_key("`"))
+
+    def test_ask_ignores_option_backtick_shortcut(self):
+        self.deck.scr.get_wch.side_effect = ["\x1b", "`", "x", "\n"]
+        with mock.patch.object(self.deck, "draw"), mock.patch.object(self.deck, "put"):
+            self.assertEqual(self.deck.ask("Prompt"), "x")
 
     def test_read_key_combines_escape_shortcuts_and_restores_timeout(self):
         for wait in (250, -1):
