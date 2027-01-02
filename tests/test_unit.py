@@ -2688,6 +2688,194 @@ class SplitViewTests(unittest.TestCase):
         ])
 
 
+class SaveConversationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        self.config_dir = os.path.join(self.root, "claude")
+        self.project_dir = os.path.join(self.config_dir, "projects", "-tmp-app")
+        os.makedirs(self.project_dir)
+        self.cwd = os.path.join(self.root, "app")
+        os.makedirs(self.cwd)
+        self.settings_path = os.path.join(self.root, "config", "config.json")
+
+    def _write_jsonl(self, sid, lines):
+        path = os.path.join(self.project_dir, sid + ".jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            for item in lines:
+                f.write(item if isinstance(item, str) else json.dumps(item))
+                f.write("\n")
+        return path
+
+    def test_read_and_format_conversation_skips_broken_lines_and_tool_output(self):
+        sid = "sess-123"
+        path = self._write_jsonl(sid, [
+            "{not valid json",
+            "[1, 2, 3]",
+            {"type": "user", "isMeta": True, "message": {"role": "user", "content": "META_NOISE"}},
+            {
+                "type": "user",
+                "cwd": self.cwd,
+                "timestamp": "2027-01-02T10:15:30Z",
+                "message": {"role": "user", "content": "Fix this:\n```python\nprint('hi')\n```"},
+            },
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "SECRET_THINKING"},
+                        {"type": "text", "text": "Let me check the file."},
+                        {"type": "tool_use", "name": "Read", "input": {"file_path": "/secret/path"}},
+                    ],
+                },
+            },
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "1", "content": "SECRET_TOOL_OUTPUT"}],
+                },
+            },
+            {
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Done!"}]},
+            },
+        ])
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.config_dir}):
+            found = claude.find_conversation(sid)
+        self.assertEqual(found, path)
+        meta, turns = claude.read_conversation(found)
+        self.assertEqual(meta["cwd"], self.cwd)
+        md = claude.format_conversation_markdown("Fix bug", self.cwd, "2027-01-02 10:15", turns)
+        self.assertIn("# Fix bug", md)
+        self.assertIn(self.cwd, md)
+        self.assertIn("2027-01-02 10:15", md)
+        self.assertIn("```python\nprint('hi')\n```", md)
+        self.assertIn("## You", md)
+        self.assertIn("## Claude", md)
+        self.assertIn("- Tool: `Read`", md)
+        self.assertNotIn("SECRET_TOOL_OUTPUT", md)
+        self.assertNotIn("SECRET_THINKING", md)
+        self.assertNotIn("META_NOISE", md)
+        self.assertNotIn("/secret/path", md)
+
+    def test_read_conversation_filters_claude_tags_in_user_blocks(self):
+        sid = "sess-tags"
+        path = self._write_jsonl(sid, [
+            {"type": "user", "message": {"role": "user", "content": "<system-reminder>HIDDEN_REMINDER</system-reminder>"}},
+            {"type": "user", "message": {"role": "user", "content": "<task-notification>HIDDEN_TASK</task-notification>"}},
+            {"type": "user", "message": {"role": "user", "content": "<local-command-caveat>HIDDEN_CAVEAT</local-command-caveat>"}},
+            {"type": "user", "message": {"role": "user", "content": "<local-command-stdout>HIDDEN_CMD_OUT</local-command-stdout>"}},
+            {"type": "user", "message": {"role": "user", "content": "<bash-stdout>HIDDEN_BASH_OUT</bash-stdout>"}},
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "<system-reminder>BLOCK_REMINDER</system-reminder>"},
+                        {"type": "text", "text": "<div>Why is this misaligned?</div>"},
+                    ],
+                },
+            },
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "<command-name>/compact</command-name>\n<command-message>compact</command-message>",
+                },
+            },
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "<command-message>review</command-message>\n<command-name>/review</command-name>",
+                },
+            },
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "<bash-input>git status</bash-input>",
+                },
+            },
+        ])
+        _, turns = claude.read_conversation(path)
+        md = claude.format_conversation_markdown("Tags", self.cwd, "2027-01-02 10:15", turns)
+        for hidden in (
+            "HIDDEN_REMINDER",
+            "HIDDEN_TASK",
+            "HIDDEN_CAVEAT",
+            "HIDDEN_CMD_OUT",
+            "HIDDEN_BASH_OUT",
+            "BLOCK_REMINDER",
+        ):
+            self.assertNotIn(hidden, md)
+        self.assertIn("<div>Why is this misaligned?</div>", md)
+        self.assertIn("/compact", md)
+        self.assertIn("/review", md)
+        self.assertIn("git status", md)
+
+    def test_sidebar_save_missing_and_existing_file(self):
+        deck = sidebar.Deck(mock.Mock(), Settings(self.settings_path))
+        deck.nav = [
+            {"key": "@1", "name": "My Session", "cwd": self.cwd, "sid": "missing-sid", "kind": "claude"},
+            {"key": "@2", "name": "shell", "cwd": self.cwd, "sid": None, "kind": "shell"},
+        ]
+        deck.cursor = "@2"
+        deck.key("S")
+        self.assertEqual(deck.msg, "Shells have no conversation")
+
+        deck.cursor = "@1"
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.config_dir}):
+            deck.key("S")
+        self.assertEqual(deck.msg, "Conversation not found")
+
+        sid = "existing-sid"
+        self._write_jsonl(sid, [{
+            "type": "user",
+            "cwd": self.cwd,
+            "timestamp": "2027-01-02T10:15:30Z",
+            "message": {"role": "user", "content": "Hello Claude"},
+        }])
+        deck.nav[0]["sid"] = sid
+        out_path = os.path.join(self.cwd, "My-Session.md")
+
+        # First save succeeds and creates a 0o600 file.
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.config_dir}), \
+             mock.patch.object(deck, "ask", return_value=out_path) as ask:
+            deck.key("S")
+        self.assertEqual(ask.call_args.args[0], "Save as")
+        self.assertTrue(ask.call_args.args[1].endswith("My-Session.md"))
+        self.assertTrue(os.path.isfile(out_path))
+        self.assertIn("Saved to", deck.msg)
+        if os.name == "posix":
+            self.assertEqual(os.stat(out_path).st_mode & 0o777, 0o600)
+
+        # Existing file: declining overwrite leaves original contents intact.
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write("KEEP ME")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.config_dir}), \
+             mock.patch.object(deck, "ask", side_effect=[out_path, "n"]):
+            deck.key("S")
+        self.assertEqual(deck.msg, "Not saved")
+        with open(out_path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "KEEP ME")
+
+        # Existing file: confirming overwrite replaces it.
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.config_dir}), \
+             mock.patch.object(deck, "ask", side_effect=[out_path, "y"]):
+            deck.key("S")
+        self.assertIn("Saved to", deck.msg)
+        with open(out_path, encoding="utf-8") as f:
+            self.assertIn("Hello Claude", f.read())
+
+    def test_help_mentions_save_key(self):
+        lines = [line for _, group in sidebar.HELP for line in group]
+        self.assertTrue(any("S " in line and "save" in line.lower() for line in lines))
+
+
 class PlainSymbols(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
