@@ -99,6 +99,37 @@ def check_config():
     return True, "readable: " + path
 
 
+def check_notify_command():
+    path = settings.default_path()
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return True, "disabled"
+        with open(path, encoding="utf-8") as f:
+            values = json.load(f)
+    except (OSError, ValueError):
+        return True, "disabled"
+    if not isinstance(values, dict) or "notify_command" not in values:
+        return True, "disabled"
+    command = values["notify_command"]
+    if not settings.valid("notify_command", command):
+        return False, "invalid notify_command in " + path + " (expected a list of non-empty strings)"
+    if not command:
+        return True, "disabled"
+    exe = command[0]
+    if os.path.dirname(exe):
+        if not os.path.exists(exe):
+            return False, "command not found: " + exe
+        if os.path.isdir(exe):
+            return False, "command is a directory: " + exe
+        if not os.access(exe, os.X_OK):
+            return False, "command is not executable: " + exe
+        return True, "executable: " + exe
+    resolved = shutil.which(exe)
+    if resolved:
+        return True, "executable: " + resolved
+    return False, "command not found: " + exe
+
+
 def check_sidebar_log():
     path = log_path()
     try:
@@ -125,6 +156,7 @@ def doctor():
         ("Claude Code", (bool(executable), executable or
                          "not found; install it or set DECKRAIL_CLAUDE to its path")),
         ("config.json", check_config()),
+        ("notify_command", check_notify_command()),
         ("sidebar.log", check_sidebar_log()),
     ]
     for label, (ok, message) in checks:

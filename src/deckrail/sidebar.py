@@ -2,6 +2,7 @@
 import html
 import locale
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -88,6 +89,56 @@ def notify(name, waiting):
     else:
         return
     threading.Thread(target=helper, args=command, daemon=True).start()
+
+
+COMMAND_TIMEOUT = 10
+
+
+def run_notify_command(command, name, waiting, timeout=COMMAND_TIMEOUT):
+    """Run a user-configured command without a shell, bounding runtime and swallowing errors."""
+    env = os.environ.copy()
+    env["DECKRAIL_SESSION"] = str(name).replace("\0", "")
+    env["DECKRAIL_EVENT"] = "waiting" if waiting else "finished"
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            list(command),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            shell=False,
+            start_new_session=(not tmux.WINDOWS),
+        )
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                if not tmux.WINDOWS and hasattr(os, "killpg"):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+def notify_command(command, name, waiting, timeout=COMMAND_TIMEOUT):
+    """Start the user-configured command on a daemon thread so the sidebar never blocks."""
+    if not command:
+        return None
+    thread = threading.Thread(
+        target=run_notify_command,
+        args=(list(command), name, waiting, timeout),
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 
 def shortcut_key(c):
@@ -340,11 +391,18 @@ class Deck:
         }
         for r in rows:
             before = self.last.get(r["key"])
-            if self.settings["notifications"] and not r["active"] and before is not None:
+            if not r["active"] and before is not None:
+                waiting = None
                 if r["status"] in NEEDS_YOU and before not in NEEDS_YOU:
-                    notify(r["name"], True)
+                    waiting = True
                 elif before in WORKING and r["status"] in ("idle", "exited"):
-                    notify(r["name"], False)
+                    waiting = False
+                if waiting is not None:
+                    if self.settings["notifications"]:
+                        notify(r["name"], waiting)
+                    command = self.settings["notify_command"]
+                    if command:
+                        notify_command(command, r["name"], waiting)
             if before in WORKING and r["status"] not in WORKING and not r["active"]:
                 self.unread.add(r["key"])
             if (r["active"] or r["status"] in WORKING) and r["key"] not in self.manual_unread:
