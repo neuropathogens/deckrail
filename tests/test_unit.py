@@ -2570,6 +2570,85 @@ class Status(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class Go(unittest.TestCase):
+    WINDOWS = [window("@1", 1, label="API"), window("@2", 2, label="api tests"), window("@3", 3, label="Web site"),
+               window("@4", 4, label="web"), window("@5", 5, label="Web")]
+
+    def go(self, name, windows=None, sessions=(), clients="/dev/ttys001: deck", returncode=0):
+        """Run `deckrail go`. Returns the exit code, the output and the tmux commands that change something."""
+        found = {s["pid"]: dict({"tty": "ttys001", "kind": "interactive", "entrypoint": "cli"}, **s) for s in sessions}
+        listed = mock.Mock(stdout="\n".join(self.WINDOWS if windows is None else windows), returncode=0)
+        calls = []
+
+        def run(*args):
+            if args[0] == "list-windows":
+                return listed
+            calls.append(args)
+            return mock.Mock(stdout="", returncode=returncode)
+
+        def ui(*args):
+            if args[0] == "list-clients":
+                return mock.Mock(stdout=clients)
+            calls.append(args)
+            return mock.Mock(stdout="", returncode=0)
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+             mock.patch.object(tmux, "problem", return_value=None), \
+             mock.patch.object(claude, "live_sessions", return_value=found), \
+             mock.patch.object(tmux, "sessions", side_effect=run), mock.patch.object(tmux, "ui", side_effect=ui):
+            code = cli.main(["go", name])
+        return code, out.getvalue() + err.getvalue(), calls
+
+    def switched(self, win):
+        return 0, "", [("select-window", "-t", win), ("select-pane", "-t", "deck:0.1")]
+
+    def test_exact_name_wins_over_part_of_another(self):
+        self.assertEqual(self.go("api"), self.switched("@1"))
+        self.assertEqual(self.go("WEB SITE"), self.switched("@3"))
+
+    def test_same_case_wins_when_names_differ_only_in_case(self):
+        self.assertEqual(self.go("web"), self.switched("@4"))
+        self.assertEqual(self.go("Web"), self.switched("@5"))
+
+    def test_part_of_one_name_is_enough(self):
+        self.assertEqual(self.go("TEST"), self.switched("@2"))
+
+    def test_several_matches_are_listed_and_nothing_changes(self):
+        for name, listed in (("WEB", ["web", "Web"]), ("p", ["API", "api tests"])):
+            code, text, calls = self.go(name)
+            self.assertEqual((code, calls), (1, []))
+            self.assertEqual(text.splitlines(), ["Several sessions match %s:" % name] + ["  " + n for n in listed])
+
+    def test_no_match(self):
+        for name in ("nope", "", " "):
+            code, text, calls = self.go(name)
+            self.assertEqual((code, calls), (1, []))
+            self.assertIn("No session matches", text)
+        self.assertEqual(self.go("api", windows=[])[0], 1)
+
+    def test_a_session_from_another_terminal_is_not_opened(self):
+        code, text, calls = self.go("else", sessions=[{"pid": 9, "name": "Elsewhere"}])
+        self.assertEqual((code, text, calls), (1, "Elsewhere isn't open in deckrail.\n", []))
+
+    def test_closed_deckrail_selects_for_next_time(self):
+        code, text, calls = self.go("tests", clients="")
+        self.assertEqual((code, calls), (0, [("select-window", "-t", "@2")]))
+        self.assertEqual(text, "deckrail isn't open. You'll see api tests when you run deckrail.\n")
+
+    def test_a_session_that_just_ended(self):
+        code, text, calls = self.go("tests", returncode=1)
+        self.assertEqual((code, text), (1, "Could not switch to api tests.\n"))
+        self.assertEqual(calls, [("select-window", "-t", "@2")])
+
+    def test_control_characters_never_reach_the_terminal(self):
+        windows = [window("@1", 1, label="a\x1b[31mred"), window("@2", 2, label="a\x07bell")]
+        code, text, _ = self.go("a\x1b", windows=windows)
+        self.assertEqual(code, 1)
+        self.assertEqual(text, "Several sessions match a:\n  a[31mred\n  abell\n")
+        self.assertEqual(self.go("a[31mred", windows=windows), self.switched("@1"))
+
+
 class Focus(unittest.TestCase):
 
     def test_ghostty_focus(self):

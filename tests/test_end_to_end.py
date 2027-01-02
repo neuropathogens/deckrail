@@ -572,6 +572,36 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: windows() == [first], "the section to close")
         d.wait(lambda: "Work" not in d.sidebar() and "▾ Sessions" in d.sidebar(), "the other section to stay")
 
+    def test_going_to_a_session_from_another_terminal(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        d.type("\x1bn")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+
+        def active_window():
+            return d.tmux("s", "list-windows", "-t", "main", "-F", "#{?window_active,#{window_id},}").strip()
+
+        first, second = d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}").split()
+        self.focus_sidebar()
+        d.type("e\x7f\x7f\x7fTwo\n")
+        d.wait(lambda: "○ Two" in d.sidebar(), "the new name")
+
+        moved = d.cli("go", "api")
+        self.assertEqual((moved.returncode, moved.stdout, moved.stderr), (0, "", ""))
+        self.assertEqual(active_window(), first)
+        self.assertEqual(d.tmux("ui", "display", "-p", "-t", "deck:0.1", "#{pane_active}").strip(), "1")
+
+        self.assertEqual(d.cli("go", "nope").returncode, 1)
+        self.assertEqual(active_window(), first)
+
+        self.focus_sidebar()
+        d.type("q")
+        self.assertEqual(d.exit_code(), 0)
+        closed = d.cli("go", "tw")
+        self.assertEqual(closed.returncode, 0, closed.stderr)
+        self.assertIn("deckrail isn't open", closed.stdout)
+        self.assertEqual(active_window(), second)
+
     def test_session_marks(self):
         d = self.d
         d.wait(lambda: "○ api" in d.sidebar(), "the first session")

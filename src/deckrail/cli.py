@@ -152,6 +152,52 @@ def clean_text(value):
     return "".join(c for c in value if c.isprintable())
 
 
+def print_any_name(stream):
+    """Names can hold characters that the terminal's encoding can't."""
+    if hasattr(stream, "reconfigure") and (stream.encoding or "").lower() not in ("utf-8", "utf8"):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def find(name, items):
+    """The items that match a name best: exactly, then in another case, then in part."""
+    name = clean_text(name).strip()
+    names = [clean_text(str(item["name"])).strip() for item in items]
+    for match in (lambda n: n == name,
+                  lambda n: n.casefold() == name.casefold(),
+                  lambda n: name.casefold() in n.casefold()):
+        found = [item for item, n in zip(items, names) if name and match(n)]
+        if found:
+            return found
+    return []
+
+
+def go(name):
+    """Switch to a session from another terminal."""
+    attached, extra = claude.discover(claude.Processes())
+    print_any_name(sys.stdout)
+    print_any_name(sys.stderr)
+    found = find(name, attached)
+    if not found:
+        elsewhere = find(name, extra)
+        print("%s isn't open in deckrail." % clean_text(str(elsewhere[0]["name"])) if len(elsewhere) == 1
+              else "No session matches %s." % clean_text(name), file=sys.stderr)
+        return 1
+    if len(found) > 1:
+        print("Several sessions match %s:" % clean_text(name), file=sys.stderr)
+        for w in found:
+            print("  " + clean_text(str(w["name"])), file=sys.stderr)
+        return 1
+    chosen = clean_text(str(found[0]["name"]))
+    if tmux.sessions("select-window", "-t", found[0]["win"]).returncode:
+        print("Could not switch to %s." % chosen, file=sys.stderr)
+        return 1
+    if tmux.ui("list-clients").stdout.strip():
+        tmux.ui("select-pane", "-t", "deck:0.1")
+    else:
+        print("deckrail isn't open. You'll see %s when you run deckrail." % chosen)
+    return 0
+
+
 def status(as_json=False):
     """List running sessions without opening the sidebar or changing any files."""
     attached, extra = claude.discover(claude.Processes())
@@ -164,8 +210,7 @@ def status(as_json=False):
         {"name": str(e["name"]), "status": str(e["session"].get("status") or "unknown")}
         for e in extra
     )
-    if hasattr(sys.stdout, "reconfigure") and (sys.stdout.encoding or "").lower() not in ("utf-8", "utf8"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    print_any_name(sys.stdout)
     if as_json:
         print(json.dumps(items, ensure_ascii=False))
     else:
@@ -205,6 +250,8 @@ def main(argv=None):
     sub.add_parser("doctor", help="check setup and report problems without changing anything")
     st = sub.add_parser("status", help="list running sessions without opening deckrail")
     st.add_argument("--json", action="store_true", help="output as JSON")
+    g = sub.add_parser("go", help="switch to a session from another terminal")
+    g.add_argument("name", metavar="NAME", help="its name, or a part that only one session has")
     sub.add_parser("reload", help="restart the layout; sessions keep running")
     s = sub.add_parser("stop", help="end every session and quit")
     s.add_argument("-y", "--yes", action="store_true", help="don't ask")
@@ -217,6 +264,8 @@ def main(argv=None):
         return 1
     if args.command == "status":
         return status(args.json)
+    if args.command == "go":
+        return go(args.name)
     if args.command == "reload":
         return reload()
     if args.command == "stop":
