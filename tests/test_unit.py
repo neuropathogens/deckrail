@@ -3195,6 +3195,7 @@ class SplitViewTests(unittest.TestCase):
 
         with mock.patch.object(cli.tmux, "sessions") as sess, \
                 mock.patch.object(cli.tmux, "ui"), \
+                mock.patch.object(claude, "discover", return_value=([], [])), \
                 mock.patch.object(restore, "save"), \
                 mock.patch("builtins.input", return_value="n") as ask:
             sess.return_value = mock.Mock(stdout="@1\n@2\n")
