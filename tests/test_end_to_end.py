@@ -571,10 +571,14 @@ class EndToEnd(unittest.TestCase):
         d.wait(lambda: option + "g new" in d.sidebar() and option + "; sidebar" in d.sidebar(),
                "the new keys in the hints")
         self.assertNotIn(option + "1-9", d.sidebar())
-        listed = d.tmux("ui", "list-keys", "-T", "root").splitlines()
-        keys = [line.split(" root ")[1].split()[0].strip('"') for line in listed]
-        # tmux has its own Option bindings for the mouse.
-        self.assertEqual({key for key in keys if key.startswith("M-") and "Mouse" not in key}, {"M-g", "M-;"})
+
+        def option_keys():
+            listed = d.tmux("ui", "list-keys", "-T", "root").splitlines()
+            keys = {line.split(" root ")[1].split()[0].strip('"') for line in listed}
+            # tmux has its own Option bindings for the mouse.
+            return {key for key in keys if key.startswith("M-") and "Mouse" not in key}
+        # The sidebar can show the new hints before the last key is bound.
+        d.wait(lambda: option_keys() == {"M-g", "M-;"}, "the new keys")
 
         d.type("\x1bg")
         d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
