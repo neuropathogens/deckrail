@@ -157,6 +157,10 @@ def find_conversation(session_id):
 _HIDDEN_USER_TAG_RE = re.compile(
     r"^\s*<(?:system-reminder|task-notification|local-command-caveat|local-command-stdout|bash-stdout)(?:\s[^>]*)?>"
 )
+_COMMAND_MESSAGE_TAG_RE = re.compile(
+    r"^\s*<command-message(?:\s[^>]*)?>.*?</command-message>\s*",
+    re.DOTALL,
+)
 _USER_COMMAND_TAG_RE = re.compile(
     r"^\s*<(command-name|bash-input)(?:\s[^>]*)?>(.*?)</\1>",
     re.DOTALL,
@@ -167,6 +171,11 @@ def _clean_user_text(text):
     """Filter out Claude Code internal or output tags from a user text block."""
     if _HIDDEN_USER_TAG_RE.match(text):
         return None
+    stripped = _COMMAND_MESSAGE_TAG_RE.sub("", text, count=1)
+    if stripped != text:
+        text = stripped
+        if not text.strip():
+            return None
     m = _USER_COMMAND_TAG_RE.match(text)
     if m:
         cmd = m.group(2).strip()

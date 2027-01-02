@@ -361,6 +361,56 @@ class EndToEnd(unittest.TestCase):
         d.type("eHome\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7fPlay\n")
         d.wait(lambda: "▸ Play" in d.sidebar(), "a renamed section")
 
+    @unittest.skipIf(WINDOWS, "sends terminal mouse reports")
+    def test_clicking_and_dragging_sessions(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        d.type("\x1bn")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+
+        def windows():
+            return d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}").split()
+
+        def active_window():
+            return d.tmux("s", "display", "-p", "-t", "main", "#{window_id}").strip()
+
+        def row(text):
+            return next(y for y, line in enumerate(d.sidebar().splitlines()) if text in line)
+
+        def button(y, up=False):  # what a terminal sends for the left button, in SGR form
+            d.type("\x1b[<0;6;%d%s" % (y + 1, "m" if up else "M"))
+            time.sleep(0.3)
+
+        first, second = windows()
+        d.wait(lambda: active_window() == second, "the second session to open")
+        y = row(" 1")
+        button(y)
+        button(y, up=True)
+        d.wait(lambda: active_window() == first, "a click to open the first session")
+
+        start, end = row(" 2"), row(" 1")
+        button(start)
+        d.type("\x1b[<32;6;%dM" % (end + 1))  # moving with the button held
+        button(end, up=True)
+        d.wait(lambda: windows() == [second, first], "the dragged session to move up")
+        self.assertEqual(active_window(), first)
+
+        # Let go over the session, then end a drag that started there on the sidebar: nothing moves.
+        button(row(" 1"))
+        d.type("\x1b[<0;60;5m")
+        d.type("\x1b[<0;60;8M\x1b[<32;6;%dM\x1b[<0;6;%dm" % ((row(" 2") + 1,) * 2))
+        time.sleep(1)
+        self.assertEqual(windows(), [second, first])
+
+        self.focus_sidebar()             # the cursor is still on the dragged session
+        d.type("mWork\n")
+        d.wait(lambda: "▾ Work" in d.sidebar() and "▾ Sessions" in d.sidebar(), "a second section")
+        start, end = row(" 2"), row("▾ Work")
+        button(start)
+        d.type("\x1b[<32;6;%dM" % (end + 1))
+        button(end, up=True)
+        d.wait(lambda: "▾ Sessions" not in d.sidebar(), "the drop on a section header")
+
     def test_option_keys_do_not_type_into_prompts(self):
         d = self.d
         d.wait(lambda: "○ api" in d.sidebar(), "the first session")
@@ -376,6 +426,17 @@ class EndToEnd(unittest.TestCase):
         d.type("\x1b2")
         d.wait(lambda: active_window() == second, "Option+2 to switch to the second session")
 
+        # Open the filter from a session, then return to that session.
+        d.type("\x1b/")
+        d.wait(lambda: d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_active}").strip() == "1",
+               "Option+/ to focus the sidebar")
+        d.type("api")
+        d.wait(lambda: "/api" in d.sidebar(), "typing into the filter")
+        d.type("\x1b")
+        d.wait(lambda: d.tmux("ui", "display", "-p", "-t", "deck:0.1", "#{pane_active}").strip() == "1",
+               "Escape to return to the session")
+        self.assertEqual(active_window(), second)
+
         # Settings screen: plain 1 and n must stay in settings, Option+1 switches away.
         self.focus_sidebar()
         d.type(",")
@@ -389,6 +450,7 @@ class EndToEnd(unittest.TestCase):
         # Rename prompt: Option keys are ignored, plain digits and n are kept.
         self.focus_sidebar()
         d.type("e\x7f\x7f\x7f1n")
+        d.type("\x1b/")
         d.type("\x1b1")
         d.type("\x1b2")
         d.type("\x1bn")

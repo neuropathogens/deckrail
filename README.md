@@ -66,6 +66,7 @@ From anywhere:
 | Key | Action |
 |---|---|
 | `⌥1`-`⌥9` | switch to a session |
+| `⌥/` | find a session from anywhere. Enter opens the match. Esc returns to the pane you started in. |
 | `⌥n` | new session |
 | `⌥s` | move between the sidebar and the session |
 
@@ -98,11 +99,13 @@ In the sidebar:
 
 After a restart, deckrail asks which sessions to resume. Press y for one or a for all remaining sessions. Names, folders and IDs are saved in sessions.json beside config.json. Running sessions are skipped. Running `deckrail stop` clears the list. Recent folders for `f` are saved privately in folders.json beside config.json.
 
-You can also click a row, section or setting. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
+You can also click a row, section or setting. Drag a session onto another one to put it there, or onto a section's name to move it into that section; dragging a selected session to another section takes every selected one. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
 
 ## Make it yours
 
-Press `,` to change the name at the top, theme, width, key hints, Git branch display, and the permissions new sessions start with. Collapsed sections still show sessions that need you.
+Press `,` to change the name at the top, theme, width, key hints, Git branch display, symbols, and the permissions new sessions start with. Collapsed sections still show sessions that need you.
+
+**Symbols** defaults to `Unicode`, which uses marks like `⠹`, `●` and `○`. Choose `Plain` (or set `"symbols": "plain"` in `config.json`) to use only ordinary keyboard characters: `*` for working, `!` for waiting for you, `+` for finished since you last looked, `o` for idle, `x` for exited with an error, `$` for a shell and `~` for a shell's status. Every status keeps its own character, so you never need color to tell them apart. Section arrows (`>` closed, `v` open), the selected marker (`>`), truncation (`.`), colored marks (`*`), prompts, key hints, the settings screen and `?` help use plain ASCII too. If your terminal isn't set to UTF-8, `Plain` is used automatically unless you chose `Unicode` or `Plain` yourself. On Windows, deckrail only uses `Plain` when you choose it. Emoji or other marks you set on a session are shown as you typed them.
 
 **The terminal title** shows how many sessions need you, such as `(2) deckrail`, so you can tell even when the window is behind others.
 
@@ -151,10 +154,13 @@ deckrail runs two private tmux servers: one owns your sessions, the other draws 
 
 Status comes from the files Claude Code keeps in `~/.claude/sessions`. deckrail only reads them, and sends nothing over the network. That format is undocumented, so a Claude Code update could break the status marks. If that happens, please open an issue.
 
-In **Other windows**, Enter focuses a session in macOS Terminal, iTerm2, Konsole, or kitty.
+In **Other windows**, Enter focuses a session in macOS Terminal, iTerm2, Ghostty, Konsole, or kitty.
 Konsole tab selection needs `busctl`. Raising the Konsole window also needs
 X11 and `xdotool`. On Wayland, deckrail can select the tab and asks you to
 switch to the window.
+
+Ghostty support on macOS requires Ghostty 1.4.0 or newer for TTY-based
+terminal matching through AppleScript. macOS may request Automation permission.
 
 On Linux, set `allow_remote_control socket-only` in `kitty.conf` and start
 kitty with a private socket (for example,
