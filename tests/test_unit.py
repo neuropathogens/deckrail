@@ -4,6 +4,7 @@ import io
 import json
 import ntpath
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -1916,6 +1917,46 @@ class Status(unittest.TestCase):
         result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+
+
+class Completion(unittest.TestCase):
+    def test_every_command_is_in_each_script_and_internal_ones_are_not(self):
+        for shell in ("bash", "zsh", "fish"):
+            script = cli.completion_script(shell)
+            for command in ("doctor", "status", "reload", "stop", "completion"):
+                self.assertIn(command, script, shell)
+            for internal in ("_sidebar", "_main"):
+                self.assertNotIn(internal, script, shell)
+            json_option = "-l json" if shell == "fish" else "--json"
+            yes_option = "-l yes" if shell == "fish" else "--yes"
+            self.assertIn(json_option, script, shell)
+            self.assertIn(yes_option, script, shell)
+            for choice in ("bash", "zsh", "fish"):
+                self.assertIn(choice, script, shell)
+
+    def test_completion_command_prints_the_script(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["completion", "bash"]), 0)
+        self.assertEqual(out.getvalue(), cli.completion_script("bash"))
+
+    def test_unknown_shell_is_a_clear_error(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            cli.main(["completion", "tcsh"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("invalid choice: 'tcsh'", err.getvalue())
+        self.assertIn("bash", err.getvalue())
+
+    def test_installed_shells_accept_their_script(self):
+        for shell in ("bash", "zsh", "fish"):
+            exe = shutil.which(shell)
+            if not exe:
+                continue
+            check = [exe, "--no-execute"] if shell == "fish" else [exe, "-n"]
+            result = subprocess.run(check + ["/dev/stdin"], input=cli.completion_script(shell),
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, shell + ": " + result.stderr)
 
 class Focus(unittest.TestCase):
     def test_first_terminal_that_answers_wins(self):

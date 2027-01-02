@@ -138,6 +138,9 @@ Settings are saved in `~/.config/deckrail/config.json`. You can add your own the
 - `deckrail doctor`: check tmux, Claude Code, settings and the sidebar crash log without starting sessions or changing files
 - `deckrail reload`: restart the layout without touching sessions
 - `deckrail stop`: end every session and quit
+- `deckrail completion bash`, `zsh` or `fish`: print a completion script for that shell
+
+To complete commands and options with Tab, add one line to your shell's settings (nothing is changed for you): `eval "$(deckrail completion bash)"` in `~/.bashrc`, `eval "$(deckrail completion zsh)"` in `~/.zshrc`, or `deckrail completion fish | source` in `~/.config/fish/config.fish`.
 
 Set `DECKRAIL_CLAUDE` if `claude` isn't on your PATH. If the sidebar crashes it restarts itself and logs to `~/.local/state/deckrail/sidebar.log`.
 

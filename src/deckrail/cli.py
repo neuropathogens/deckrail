@@ -194,11 +194,7 @@ def stop(yes):
     return 0
 
 
-def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    internal = {"_sidebar": sidebar_pane, "_main": main_pane}
-    if argv and argv[0] in internal:
-        return internal[argv[0]]()
+def build_parser():
     p = argparse.ArgumentParser(prog="deckrail", description="Many Claude Code sessions in one terminal window.")
     p.add_argument("--version", action="version", version="deckrail " + __version__)
     sub = p.add_subparsers(dest="command", metavar="command")
@@ -208,9 +204,108 @@ def main(argv=None):
     sub.add_parser("reload", help="restart the layout; sessions keep running")
     s = sub.add_parser("stop", help="end every session and quit")
     s.add_argument("-y", "--yes", action="store_true", help="don't ask")
-    args = p.parse_args(argv)
+    c = sub.add_parser("completion", help="print a shell completion script")
+    c.add_argument("shell", choices=("bash", "zsh", "fish"), help="the shell to print a completion script for")
+    return p
+
+
+def command_specs(parser):
+    """(name, help, [(options, help)], [choices]) for each public command, read from the parser
+    so a new command is completed without touching the scripts. Internal commands starting
+    with "_" are not in the parser and never show up."""
+    specs = []
+    for action in parser._actions:
+        if not isinstance(action, argparse._SubParsersAction):
+            continue
+        helps = {choice.dest: choice.help for choice in action._choices_actions}
+        for name, sub in action.choices.items():
+            if name.startswith("_"):
+                continue
+            options, choices = [], []
+            for a in sub._actions:
+                if a.option_strings:
+                    options.append((list(a.option_strings), a.help or ""))
+                elif a.choices:
+                    choices = list(a.choices)
+            specs.append((name, helps.get(name) or "", options, choices))
+    return specs
+
+
+def _single_quoted(text):
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def completion_script(shell):
+    """A completion script for bash, zsh or fish, built from the command list."""
+    specs = command_specs(build_parser())
+    names = [name for name, _, _, _ in specs]
+    if shell == "bash":
+        lines = [
+            "_deckrail() {",
+            "    local cur",
+            '    cur="${COMP_WORDS[COMP_CWORD]}"',
+            "    COMPREPLY=()",
+            "    if [[ $COMP_CWORD -eq 1 ]]; then",
+            '        COMPREPLY=( $(compgen -W "%s" -- "$cur") )' % " ".join(names + ["--version", "--help"]),
+            "        return",
+            "    fi",
+            '    case "${COMP_WORDS[1]}" in',
+        ]
+        for name, _, options, choices in specs:
+            words = choices + [option for group, _ in options for option in group]
+            if words:
+                lines.append('        %s) COMPREPLY=( $(compgen -W "%s" -- "$cur") ) ;;' % (name, " ".join(words)))
+        lines += ["    esac", "}", "complete -F _deckrail deckrail"]
+        return "\n".join(lines) + "\n"
+    if shell == "zsh":
+        lines = ["#compdef deckrail", "_deckrail() {", "    local -a commands", "    commands=("]
+        for name, help_text, _, _ in specs:
+            lines.append("        %s" % _single_quoted("%s:%s" % (name, help_text.replace(":", " "))))
+        lines += [
+            "    )",
+            "    _arguments '1:command:->cmd' '*::arg:->args'",
+            "    case $state in",
+            "        cmd) _describe 'command' commands ;;",
+            "        args)",
+            "            case $words[1] in",
+        ]
+        for name, _, options, choices in specs:
+            args = []
+            for group, help_text in options:
+                for option in group:
+                    args.append(_single_quoted("%s[%s]" % (option, help_text.replace("[", "(").replace("]", ")"))))
+            if choices:
+                args.append(_single_quoted("1:shell:(%s)" % " ".join(choices)))
+            if args:
+                lines.append("                %s) _arguments %s ;;" % (name, " ".join(args)))
+        lines += ["            esac", "            ;;", "    esac", "}", '_deckrail "$@"']
+        return "\n".join(lines) + "\n"
+    lines = ["complete -c deckrail -f"]
+    for name, help_text, options, choices in specs:
+        lines.append("complete -c deckrail -n __fish_use_subcommand -a %s -d %s"
+                     % (name, _single_quoted(help_text)))
+        for group, option_help in options:
+            flags = " ".join(("-s " + option[1]) if len(option) == 2 else ("-l " + option[2:])
+                             for option in group)
+            lines.append("complete -c deckrail -n '__fish_seen_subcommand_from %s' %s -d %s"
+                         % (name, flags, _single_quoted(option_help)))
+        for choice in choices:
+            lines.append("complete -c deckrail -n '__fish_seen_subcommand_from %s' -a %s" % (name, choice))
+    lines.append("complete -c deckrail -n __fish_use_subcommand -l version -d 'show the version'")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    internal = {"_sidebar": sidebar_pane, "_main": main_pane}
+    if argv and argv[0] in internal:
+        return internal[argv[0]]()
+    args = build_parser().parse_args(argv)
     if args.command == "doctor":
         return doctor()
+    if args.command == "completion":
+        sys.stdout.write(completion_script(args.shell))
+        return 0
     bad = tmux.problem()
     if bad:
         print(bad, file=sys.stderr)
